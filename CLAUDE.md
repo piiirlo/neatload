@@ -25,7 +25,7 @@ Don't add other dependencies without asking.
 ## Layout
 ```
 src/neatload/
-  __init__.py      # public API: to_parquet(), NeatloadConfig, RunReport (profile() comes in v0.4)
+  __init__.py      # public API: to_parquet() only for now (plus its NeatloadConfig and RunReport types); profile() comes in v0.4. No clean(): it would shadow the clean module
   cli.py           # Typer app, exit codes, argument parsing only
   pipeline.py      # to_parquet(config): one run start to finish (what the CLI calls)
   models.py        # Pydantic: ColumnSpec, TableSchema, NeatloadConfig, RunReport
