@@ -29,7 +29,7 @@ src/neatload/
   cli.py           # Typer app, exit codes, argument parsing only
   models.py        # Pydantic: ColumnSpec, TableSchema, NeatloadConfig, RunReport
   errors.py        # exceptions carrying their CLI exit code (AmbiguityError = 2, unreadable = 3)
-  io.py            # encoding/BOM detection, transcoding, reading as all-strings
+  io.py            # streaming pre-pass: encoding, record counting, ragged rows, sample
   sniff.py         # type inference from a sample, returns TableSchema
   rules.py         # null tokens, regexes, date format candidates, money parsing
   clean.py         # builds Polars expressions from a TableSchema
@@ -46,7 +46,8 @@ tests/
 ```
 
 ## Pipeline
-1. **Read**: detect encoding (UTF-8, UTF-8 with BOM, fall back to cp1252). Polars `scan_csv` only accepts utf8, so non-UTF-8 files get transcoded to a temp UTF-8 file in a streaming way first. Read every column as String (`infer_schema=False`). Our sniffer decides types, not Polars.
+1. **Read (pre-pass, `io.py`)**: one streaming pass, line by line, never the whole file in memory. Detect encoding (UTF-8, UTF-8 with BOM, fall back to cp1252: a non-UTF-8 byte restarts the pass as cp1252). Python's `csv` module (strict mode) is the only parser that decides what a record is, so quoted delimiters, quoted newlines and escaped quotes count correctly, and bad quoting goes to rejects as `malformed quoting: ...` instead of being guessed. Blank lines are skipped and counted, not records. The pass draws a fixed-seed reservoir sample of `--sample-rows` records from the **whole** file (reproducible runs, catches format changes near the end), and writes the good records to a normalized UTF-8 temp copy with clean column names plus `__record` and `__line` columns. Polars reads that copy lazily with every column as String. Why a copy instead of scanning the original: Polars and the `csv` module disagree on some inputs (`\r`-only line endings, a quote right after a closing quote, short rows padded with nulls, blank lines read as all-null rows), and any disagreement would shift record numbers silently. The cost is a temp file the size of the input. Our sniffer decides types, not Polars.
+   **Row identity in rejects**: every reject carries its **record number** (1-based, header and blank lines excluded) and the **line number** where the record starts (1-based, header is line 1). They differ once a quoted field spans lines, so the report and rejects file always show both.
    **Ragged rows**: a row with fewer or more fields than the header goes to rejects with reason `expected N fields, got M`. Never pad a short row with nulls or truncate a long one. Field counting must respect CSV quoting (a quoted field can contain the delimiter or a newline). How it's done is decided in `io.py`, and it must stay memory-safe on big files (streaming, never the whole file in RAM).
 2. **Normalize headers**: strip, lowercase, snake_case, replace junk characters, dedupe (`price`, `price_2`). Keep a mapping original -> clean for the report.
 3. **Sniff** (on a sample, default 10,000 rows, `--sample-rows`): for each column, strip whitespace, treat null tokens as NULL, then try types in this order and pick the first one that fits: boolean -> integer -> decimal -> date -> timestamp -> string. A type "fits" if at least 98% of non-null sample values parse (`--min-match`, configurable). Below that, the column is string.
@@ -60,7 +61,7 @@ tests/
 - **Null tokens** (case-insensitive, after strip): `""`, `na`, `n/a`, `null`, `none`, `nan`, `-`, `--`, `#n/a`. Configurable.
 - **Whitespace**: strip every string value. Also replace non-breaking spaces (U+00A0) with normal spaces first.
 - **Emails**: a string column where ≥98% of values match a simple email regex is tagged `semantic_type="email"` and lowercased. Lowercasing only happens for detected email columns.
-- **Booleans**: true/false, yes/no, y/n, t/f, 1/0. Only 1/0 if the column has nothing else, and prefer integer when in doubt.
+- **Booleans**: true/false, yes/no, y/n, t/f, 1/0. 1/0 count as booleans only in a column that also has boolean words; a column of nothing but 1/0 is in doubt, so it's integer.
 - **Integers**: optional sign, optional thousands separators. Leading zeros (zip codes, IDs like `00123`) mean it stays a STRING. Never strip leading zeros.
 - **Decimals / money**: strip currency symbols (`$ € £ ¥` and codes like `USD`), thousands separators, parentheses meaning negative `(45.00)`. Whitespace between a currency symbol/code and the number is allowed on either side (`$ 19.99`, `19.99 $`, `USD 19.99`). Whitespace inside the number itself (`1 234.50`) is not. Store as Polars `Decimal`, never float. Precision and scale come from the data: scale = max digits after the separator seen, precision = max total digits + 4 headroom, capped at 38.
 - **Decimal separator**: `--decimal-sep auto|.|,`. In auto mode, `1.234,50` style is detected per column. If a column is truly ambiguous (only values like `1,234`), stop and ask for the flag. Don't guess.

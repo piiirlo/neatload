@@ -54,8 +54,9 @@ class ColumnSpec(_Model):
     # decimal only
     precision: int | None = Field(default=None, ge=1, le=38)
     scale: int | None = Field(default=None, ge=0)
+    # decimal and integer (for integers the thousands separator is the other one)
     decimal_sep: DecimalSep | None = None
-    # date only: the order chosen for slash dates, if the column has any
+    # date only: the order chosen for year-last dates, if the column has any
     date_order: DateOrder | None = None
     # timestamp only: True = values had a timezone and were converted to UTC
     timezone_aware: bool | None = None

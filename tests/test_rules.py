@@ -1,6 +1,6 @@
 """Unit tests for neatload.rules: pure, value-level parsing rules."""
 
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 
 import pytest
@@ -16,6 +16,7 @@ from neatload.rules import (
     decide_date_order,
     decimal_precision_scale,
     detect_decimal_sep,
+    is_email,
     is_null,
     normalize_header,
     normalize_headers,
@@ -23,6 +24,7 @@ from neatload.rules import (
     parse_date,
     parse_decimal,
     parse_int,
+    parse_timestamp,
 )
 from tests.fixtures.expected import EXPECTED_HEADER_MAP, NULL_TOKEN_VARIANTS
 from tests.fixtures.load import read_column, read_rows
@@ -430,3 +432,53 @@ def test_leading_zero_values_stay_strings(value: str) -> None:
     assert parse_decimal(value) is None
     assert parse_decimal(value, decimal_sep=",") is None
     assert parse_int(value) is None
+
+
+# --- timestamps -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "expected", "aware"),
+    [
+        ("2024-01-15T10:30:00", datetime(2024, 1, 15, 10, 30), False),
+        ("2024-01-15 10:30", datetime(2024, 1, 15, 10, 30), False),
+        ("2024-1-5 7:05:09.5", datetime(2024, 1, 5, 7, 5, 9, 500000), False),
+        ("2024-01-15T10:30:00Z", datetime(2024, 1, 15, 10, 30, tzinfo=UTC), True),
+        ("2024-01-15T12:30:00+02:00", datetime(2024, 1, 15, 10, 30, tzinfo=UTC), True),
+        ("2024-01-15T05:30:00-0500", datetime(2024, 1, 15, 10, 30, tzinfo=UTC), True),
+    ],
+)
+def test_parse_timestamp(value: str, expected: datetime, aware: bool) -> None:
+    assert parse_timestamp(value) == (expected, aware)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "2024-01-15",
+        "2024-01-15T25:00",
+        "2024-02-30 10:00",
+        "10:30",
+        "01/15/2024 10:30",
+        "2024-01-15T10:00+25:00",
+    ],
+)
+def test_parse_timestamp_rejects(value: str) -> None:
+    assert parse_timestamp(value) is None
+
+
+# --- emails ---------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value", ["a@example.com", " Bob@Example.COM ", "frank+orders@mail.example.net"]
+)
+def test_is_email(value: str) -> None:
+    assert is_email(value)
+
+
+@pytest.mark.parametrize(
+    "value", ["bob", "bob@", "@example.com", "a b@example.com", "a@b"]
+)
+def test_is_not_email(value: str) -> None:
+    assert not is_email(value)

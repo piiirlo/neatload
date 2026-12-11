@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections.abc import Iterable, Sequence
-from datetime import date
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal
 
 from neatload.errors import AmbiguityError
@@ -67,6 +67,16 @@ def normalize_headers(names: Sequence[str]) -> list[str]:
         used.add(name)
         result.append(name)
     return result
+
+
+# --- emails ---------------------------------------------------------------
+
+EMAIL_RE = re.compile(r"[^@\s]+@[^@\s]+\.[A-Za-z]{2,}")
+
+
+def is_email(value: str) -> bool:
+    """Simple shape check: something@domain.tld, no spaces."""
+    return EMAIL_RE.fullmatch(clean_text(value)) is not None
 
 
 # --- booleans -------------------------------------------------------------
@@ -369,3 +379,39 @@ def decide_date_order(
             "(01/02/2024 = Jan 2) or --date-order dmy (01/02/2024 = 1 Feb)."
         )
     return None
+
+
+# --- timestamps -----------------------------------------------------------
+
+_TIMESTAMP = re.compile(
+    r"(\d{4})-(\d{1,2})-(\d{1,2})[Tt ](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,6}))?)?"
+    r"\s*([Zz]|[+-]\d{2}(?::?\d{2})?)?"
+)
+
+
+def parse_timestamp(value: str) -> tuple[datetime, bool] | None:
+    """ISO 8601 date + time, T or space, optional timezone.
+
+    Returns (timestamp, timezone_aware). Aware values are converted to UTC;
+    naive ones stay naive. A date without a time is not a timestamp.
+    """
+    m = _TIMESTAMP.fullmatch(clean_text(value))
+    if not m:
+        return None
+    year, month, day, hour, minute = (int(m[i]) for i in range(1, 6))
+    second = int(m[6] or 0)
+    micro = int((m[7] or "0").ljust(6, "0"))
+    tz: timezone | None = None
+    try:
+        if offset := m[8]:
+            if offset in "Zz":
+                tz = UTC
+            else:
+                sign = -1 if offset[0] == "-" else 1
+                digits = offset[1:].replace(":", "")
+                hours, minutes = int(digits[:2]), int(digits[2:] or 0)
+                tz = timezone(sign * timedelta(hours=hours, minutes=minutes))
+        ts = datetime(year, month, day, hour, minute, second, micro, tzinfo=tz)
+    except ValueError:  # impossible date/time, or an offset of 24h or more
+        return None
+    return (ts.astimezone(UTC), True) if tz else (ts, False)
