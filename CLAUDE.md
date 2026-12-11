@@ -46,8 +46,10 @@ tests/
 
 ## Pipeline
 1. **Read**: detect encoding (UTF-8, UTF-8 with BOM, fall back to cp1252). Polars `scan_csv` only accepts utf8, so non-UTF-8 files get transcoded to a temp UTF-8 file in a streaming way first. Read every column as String (`infer_schema=False`). Our sniffer decides types, not Polars.
+   **Ragged rows**: a row with fewer or more fields than the header goes to rejects with reason `expected N fields, got M`. Never pad a short row with nulls or truncate a long one. Field counting must respect CSV quoting (a quoted field can contain the delimiter or a newline). How it's done is decided in `io.py`, and it must stay memory-safe on big files (streaming, never the whole file in RAM).
 2. **Normalize headers**: strip, lowercase, snake_case, replace junk characters, dedupe (`price`, `price_2`). Keep a mapping original -> clean for the report.
 3. **Sniff** (on a sample, default 10,000 rows, `--sample-rows`): for each column, strip whitespace, treat null tokens as NULL, then try types in this order and pick the first one that fits: boolean -> integer -> decimal -> date -> timestamp -> string. A type "fits" if at least 98% of non-null sample values parse (`--min-match`, configurable). Below that, the column is string.
+   **Near-miss warning**: if a column fails `--min-match` for a stricter type but at least 80% of its non-null sample values match that type, it stays string, but `RunReport.warnings` gets an entry naming the column, the type it almost was, the match rate, and up to 3 example values that didn't match. `--strict-types` turns near-miss warnings into exit code 2.
 4. **Clean + validate** (whole file, lazily): cast with `strict=False`. A value that was non-null before the cast and null after it is a failed value, so its row goes to rejects. Good rows go to Parquet.
 5. **Write**: Parquet with zstd compression and column statistics. Rejects go to `<output_stem>_rejects.csv`. Use `sink_parquet` so an 800 MB file never has to fit in RAM.
 6. **DDL**: print the `CREATE TABLE` to stdout and write it to `<output_stem>.sql`.
@@ -59,9 +61,10 @@ tests/
 - **Emails**: a string column where ≥98% of values match a simple email regex is tagged `semantic_type="email"` and lowercased. Lowercasing only happens for detected email columns.
 - **Booleans**: true/false, yes/no, y/n, t/f, 1/0. Only 1/0 if the column has nothing else, and prefer integer when in doubt.
 - **Integers**: optional sign, optional thousands separators. Leading zeros (zip codes, IDs like `00123`) mean it stays a STRING. Never strip leading zeros.
-- **Decimals / money**: strip currency symbols (`$ € £ ¥` and codes like `USD`), thousands separators, parentheses meaning negative `(45.00)`. Store as Polars `Decimal`, never float. Precision and scale come from the data: scale = max digits after the separator seen, precision = max total digits + 4 headroom, capped at 38.
+- **Decimals / money**: strip currency symbols (`$ € £ ¥` and codes like `USD`), thousands separators, parentheses meaning negative `(45.00)`. Whitespace between a currency symbol/code and the number is allowed on either side (`$ 19.99`, `19.99 $`, `USD 19.99`). Whitespace inside the number itself (`1 234.50`) is not. Store as Polars `Decimal`, never float. Precision and scale come from the data: scale = max digits after the separator seen, precision = max total digits + 4 headroom, capped at 38.
 - **Decimal separator**: `--decimal-sep auto|.|,`. In auto mode, `1.234,50` style is detected per column. If a column is truly ambiguous (only values like `1,234`), stop and ask for the flag. Don't guess.
 - **Dates**: candidate formats include ISO `%Y-%m-%d`, `%m/%d/%Y`, `%d/%m/%Y`, `%Y/%m/%d`, `%d-%m-%Y`, `%d.%m.%Y`, `%b %d %Y`, `%d %b %Y`. A column can mix formats (ISO and slash dates in the same column is the classic Monday problem), so we try formats in order and coalesce.
+- **Unpadded dates**: parts without zero padding (`1/5/2024`, `1-5-2024`, `1.5.2024`) are valid for slash, dash and dot formats. Don't rely on the parser being lenient: if it isn't, zero-pad the parts before parsing.
 - **Day/month order is decided per column, not per value.** If any slash value has a first part > 12, the column is day-first. If any has a second part > 12, it's month-first. If both happen, that's an error. If neither happens (everything ≤ 12), the column is **ambiguous**: exit with code 2 and a message telling the user to pass `--date-order mdy` or `--date-order dmy`. Never guess.
 - **Timestamps**: ISO 8601 with or without `T`, optional timezone. Timezone-aware values are converted to UTC. Naive ones stay naive. Record which it was in ColumnSpec.
 - Output dates are always real Date types, which show up as `YYYY-MM-DD`.
@@ -78,9 +81,9 @@ tests/
 neatload INPUT [--output PATH] [--sql-dialect postgres] [--table-name NAME]
                [--date-order auto|mdy|dmy|ymd] [--decimal-sep auto|.|,]
                [--sample-rows 10000] [--min-match 0.98]
-               [--max-reject-rate 0.01] [--rejects PATH] [--quiet]
+               [--max-reject-rate 0.01] [--rejects PATH] [--strict-types] [--quiet]
 ```
-Exit codes: `0` success. `1` the reject rate went over `--max-reject-rate` (files are still written so people can inspect them). `2` config error or ambiguity that needs a human decision (dates, decimal separator). `3` unreadable input.
+Exit codes: `0` success. `1` the reject rate went over `--max-reject-rate` (files are still written so people can inspect them). `2` config error or ambiguity that needs a human decision (dates, decimal separator), or a near-miss warning under `--strict-types`. `3` unreadable input.
 
 ## Coding rules
 - Tests come first. For any new rule, add a failing test against a fixture, then make it pass.
