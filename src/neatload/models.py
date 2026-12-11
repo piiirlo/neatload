@@ -193,8 +193,8 @@ class RunReport(_Model):
     rows_written: int = Field(ge=0)
     rows_rejected: int = Field(ge=0)
     schema_: TableSchema = Field(alias="schema")
-    # column name -> human-readable notes on what cleaning was applied
-    cleaning: dict[str, list[str]] = Field(default_factory=dict)
+    # column -> cleanup label -> how many loaded values it changed (only > 0)
+    cleaning: dict[str, dict[str, int]] = Field(default_factory=dict)
     warnings: list[NearMissWarning] = Field(default_factory=list)
     # where rows_rejected came from (the rest are cast failures)
     ragged_rows: int = Field(default=0, ge=0)  # wrong field count

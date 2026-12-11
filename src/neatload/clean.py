@@ -316,35 +316,55 @@ def clean(
     return lf.with_columns(typed_expr(c, text_expr(c, tokens)) for c in schema.columns)
 
 
-def describe_cleaning(spec: ColumnSpec) -> list[str]:
-    """Plain-ASCII notes on what clean() does to this column, for the report."""
-    notes = ["trimmed", "null tokens -> NULL"]
+# Applied to every column, and reported once rather than per column.
+ALWAYS_APPLIED = "whitespace trimmed (non-breaking spaces too), null tokens -> NULL"
+
+
+def cleanup_exprs(
+    spec: ColumnSpec, raw: pl.Expr, text: pl.Expr, typed: pl.Expr
+) -> list[tuple[str, pl.Expr]]:
+    """(label, flag) pairs: the flag is True where that cleanup changed the value.
+
+    Meant to be summed over the good rows in validate's single pass. The
+    checks are cheap literal tests on the cleaned text of values that parsed,
+    not another run of the parsing regexes.
+    """
+    stripped = raw.str.replace_all("\u00a0", " ", literal=True).str.strip_chars()
+    parsed = typed.is_not_null()
+    flags = [
+        ("whitespace trimmed", stripped != raw),
+        ("nulls from tokens", text.is_null()),
+    ]
     other = "." if spec.decimal_sep == "," else ","
     match spec.type:
         case ColumnType.string if spec.semantic_type == "email":
-            notes.append("lowercased (email)")
-        case ColumnType.boolean:
-            notes.append("yes/no, y/n, true/false, t/f, 1/0 -> boolean")
+            flags.append(("lowercased", parsed & (text != text.str.to_lowercase())))
         case ColumnType.integer:
-            notes.append(f"thousands separator '{other}' removed")
+            flags.append(
+                (
+                    f"thousands '{other}' removed",
+                    parsed & text.str.contains(other, literal=True),
+                )
+            )
         case ColumnType.decimal:
-            notes.append(
-                f"currency and thousands '{other}' removed, (x) -> -x, "
-                f"decimal '{spec.decimal_sep}', NUMERIC({spec.precision},{spec.scale}) "
-                "from full file"
-            )
+            flags += [
+                ("currency removed", parsed & text.str.contains(_CURRENCY)),
+                ("(x) -> -x", parsed & text.str.contains("(", literal=True)),
+                (
+                    f"thousands '{other}' removed",
+                    parsed & text.str.contains(other, literal=True),
+                ),
+            ]
+            if spec.decimal_sep == ",":
+                flags.append(
+                    (
+                        "decimal ',' -> '.'",
+                        parsed & text.str.contains(",", literal=True),
+                    )
+                )
         case ColumnType.date:
-            order = {DateOrder.mdy: "month-first", DateOrder.dmy: "day-first"}.get(
-                spec.date_order or DateOrder.auto
-            )
-            notes.append(
-                "date formats coalesced"
-                + (f", d/m/y parts read {order}" if order else "")
-            )
-        case ColumnType.timestamp:
-            notes.append(
-                "converted to UTC"
-                if spec.timezone_aware
-                else "kept naive (no timezone)"
-            )
-    return notes
+            iso = text.str.contains(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
+            flags.append(("reformatted to ISO", parsed & ~iso))
+        case ColumnType.timestamp if spec.timezone_aware:
+            flags.append(("converted to UTC", parsed))
+    return flags

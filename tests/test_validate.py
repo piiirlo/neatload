@@ -2,6 +2,7 @@
 
 import csv
 import io
+from collections.abc import Callable
 from datetime import date
 from decimal import Decimal
 from pathlib import Path
@@ -11,7 +12,13 @@ import pytest
 
 from neatload.clean import resolve_decimal_types
 from neatload.io import PrepassResult, prepass
-from neatload.models import ColumnSpec, ColumnType, NeatloadConfig, TableSchema
+from neatload.models import (
+    ColumnSpec,
+    ColumnType,
+    NeatloadConfig,
+    RunReport,
+    TableSchema,
+)
 from neatload.rules import (
     NULL_TOKENS,
     clean_text,
@@ -274,3 +281,58 @@ def test_good_rows_have_no_internal_columns(tmp_path: Path) -> None:
     good, _, _ = _run(DATA_DIR / "ragged_rows.csv", tmp_path)
     assert good.columns == ["id", "name", "quantity"]
     assert good["id"].to_list() == [1, 2, 3, 6, 7, 8]
+
+
+def test_company_x_cleanup_counts(company_x: CompanyX) -> None:
+    """Counts from the single pass match counts computed from the raw file."""
+    _, _, result = company_x
+    _, *rows = read_rows("company_x_orders.csv")
+    good = [row for i, row in enumerate(rows, start=1) if i not in {13, 17, 21}]
+    col = {
+        name: i
+        for i, name in enumerate(["id", "date", "email", "price", "qty", "zip", "ship"])
+    }
+
+    def count(column: str, test: Callable[[str], bool]) -> int:
+        return sum(1 for row in good if test(row[col[column]]))
+
+    def parsed(value: str) -> bool:
+        return not is_null(value)
+
+    price = result.columns["price"].cleanups
+    assert price["currency removed"] == count("price", lambda v: parsed(v) and "$" in v)
+    assert price["(x) -> -x"] == count("price", lambda v: parsed(v) and "(" in v)
+    # Company X prices stay under 1,000, so this one is 0 and left out.
+    assert price.get("thousands ',' removed", 0) == count(
+        "price", lambda v: parsed(v) and "," in v
+    )
+    assert price["nulls from tokens"] == count("price", is_null)
+
+    email = result.columns["customer_email"].cleanups
+    assert email["whitespace trimmed"] == count("email", lambda v: v != v.strip())
+    assert email["lowercased"] == count(
+        "email", lambda v: parsed(v) and clean_text(v) != clean_text(v).lower()
+    )
+    dates = result.columns["order_date"].cleanups
+    assert dates["reformatted to ISO"] == count(
+        "date", lambda v: parsed(v) and "/" in v
+    )
+    assert "whitespace trimmed" not in dates  # nothing to trim: zero counts are dropped
+    assert result.columns["order_id"].cleanups == {}
+    for name, stats in result.columns.items():
+        assert stats.cleanups.get("nulls from tokens", 0) == stats.null_count, name
+
+
+def test_cleanups_land_in_report_json(tmp_path: Path) -> None:
+    from neatload.pipeline import to_parquet
+
+    src = tmp_path / "orders.csv"
+    src.write_bytes((DATA_DIR / "company_x_orders.csv").read_bytes())
+    result = to_parquet(
+        NeatloadConfig(input_path=src, report_json=tmp_path / "report.json")
+    )
+    report = RunReport.model_validate_json(
+        (tmp_path / "report.json").read_text(encoding="utf-8")
+    )
+    assert report.cleaning == result.report.cleaning
+    assert report.cleaning["price"]["(x) -> -x"] > 0

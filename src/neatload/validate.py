@@ -13,13 +13,13 @@ reads and cleans the data once for all of them.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 import polars as pl
 
-from neatload.clean import text_expr, typed_expr
+from neatload.clean import cleanup_exprs, text_expr, typed_expr
 from neatload.io import LINE_COL, RECORD_COL, PrepassResult
 from neatload.models import ColumnType, TableSchema
 
@@ -40,6 +40,7 @@ class Validation:
     good: pl.LazyFrame  # typed schema columns only, original row order
     rejects: pl.LazyFrame  # REJECT_COLUMNS, sorted by _record_number
     stats: pl.LazyFrame  # one row of good-row stats
+    cleanup_labels: dict[str, list[str]]  # column -> labels, in stats column order
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,9 @@ class ColumnStats:
     null_count: int
     min: Any = None  # numeric, date and timestamp columns only
     max: Any = None
+    cleanups: dict[str, int] = field(
+        default_factory=dict
+    )  # only those that changed values
 
 
 @dataclass(frozen=True)
@@ -90,7 +94,8 @@ def validate(
         .with_columns(pl.any_horizontal(pl.lit(False), *failed).alias("__any_failed"))
     )
 
-    good = staged.filter(~pl.col("__any_failed")).select(
+    good_staged = staged.filter(~pl.col("__any_failed"))
+    good = good_staged.select(
         pl.col(typed[i]).alias(c.name) for i, c in enumerate(columns)
     )
 
@@ -132,21 +137,36 @@ def validate(
     )
     rejects = pl.concat([cast_rejects, ragged]).sort("_record_number")
 
-    stats = good.select(
+    labels: dict[str, list[str]] = {}
+    cleanup_sums: list[pl.Expr] = []
+    for i, c in enumerate(columns):
+        flags = cleanup_exprs(c, pl.col(c.name), pl.col(text[i]), pl.col(typed[i]))
+        labels[c.name] = [label for label, _ in flags]
+        cleanup_sums += [
+            flag.sum().alias(f"{c.name}__cleanup_{j}")
+            for j, (_, flag) in enumerate(flags)
+        ]
+    # Stats run on the good rows before the final select, so the raw and
+    # cleaned text are still there for the cleanup counts.
+    stats = good_staged.select(
         pl.len().alias("__rows"),
-        *(pl.col(c.name).null_count().alias(f"{c.name}__nulls") for c in columns),
         *(
-            pl.col(c.name).min().alias(f"{c.name}__min")
-            for c in columns
+            pl.col(typed[i]).null_count().alias(f"{c.name}__nulls")
+            for i, c in enumerate(columns)
+        ),
+        *(
+            pl.col(typed[i]).min().alias(f"{c.name}__min")
+            for i, c in enumerate(columns)
             if c.type in _HAS_STATS
         ),
         *(
-            pl.col(c.name).max().alias(f"{c.name}__max")
-            for c in columns
+            pl.col(typed[i]).max().alias(f"{c.name}__max")
+            for i, c in enumerate(columns)
             if c.type in _HAS_STATS
         ),
+        *cleanup_sums,
     )
-    return Validation(good=good, rejects=rejects, stats=stats)
+    return Validation(good=good, rejects=rejects, stats=stats, cleanup_labels=labels)
 
 
 def run_validation(
@@ -175,6 +195,11 @@ def run_validation(
                 null_count=row[f"{name}__nulls"],
                 min=row.get(f"{name}__min"),
                 max=row.get(f"{name}__max"),
+                cleanups={
+                    label: count
+                    for j, label in enumerate(validation.cleanup_labels[name])
+                    if (count := row[f"{name}__cleanup_{j}"])
+                },
             )
             for name in names
         },

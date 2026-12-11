@@ -39,7 +39,10 @@ def _report(**kwargs: object) -> RunReport:
         "malformed_rows": 1,
         "blank_lines": 4,
         "null_counts": {"cafe_owner": 3, "id": 0, "price": 1},
-        "cleaning": {"cafe_owner": ["trimmed", "null tokens -> NULL"]},
+        "cleaning": {
+            "cafe_owner": {"whitespace trimmed": 12, "nulls from tokens": 3},
+            "price": {"currency removed": 1380, "(x) -> -x": 2},
+        },
         "duration_seconds": 1.234,
     } | kwargs
     return RunReport(**values)  # type: ignore[arg-type]
@@ -71,7 +74,7 @@ def test_report_columns_and_renames() -> None:
     assert "'id'" not in text  # unchanged names are not listed
     lines = text.splitlines()
     price = next(line for line in lines if line.strip().startswith("price "))
-    assert price.split() == ["price", "decimal(9,2)", "1"]
+    assert price.split()[:3] == ["price", "decimal(9,2)", "1"]
 
 
 def test_report_warnings_section() -> None:
@@ -85,3 +88,18 @@ def test_report_warnings_section() -> None:
     assert "Warnings (1):" in text
     assert "event_date" in text and "90.0%" in text
     assert "Warnings" not in render(_report())
+
+
+def test_report_cleanups_with_counts() -> None:
+    text = render(_report())
+    lines = text.splitlines()
+    assert (
+        "  every column: whitespace trimmed (non-breaking spaces too), null tokens -> NULL"
+        in lines
+    )
+    price = next(line for line in lines if line.strip().startswith("price "))
+    assert price.endswith("currency removed: 1,380, (x) -> -x: 2")
+    owner = next(line for line in lines if line.strip().startswith("cafe_owner "))
+    assert owner.endswith("whitespace trimmed: 12, nulls from tokens: 3")
+    id_line = next(line for line in lines if line.strip().startswith("id "))
+    assert id_line.split()[-1] == "-"  # nothing changed

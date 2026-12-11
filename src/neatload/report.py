@@ -3,7 +3,8 @@ consoles can choke on fancy symbols, and data values can be anything."""
 
 from __future__ import annotations
 
-from neatload.models import ColumnSpec, ColumnType, RunReport
+from neatload.clean import ALWAYS_APPLIED
+from neatload.models import ColumnSpec, ColumnType, DateOrder, RunReport
 
 
 def _ascii(text: str) -> str:
@@ -13,6 +14,8 @@ def _ascii(text: str) -> str:
 def _type_label(col: ColumnSpec) -> str:
     if col.type is ColumnType.decimal:
         return f"decimal({col.precision},{col.scale})"
+    if col.type is ColumnType.date and col.date_order in (DateOrder.mdy, DateOrder.dmy):
+        return f"date ({col.date_order.value})"
     if col.type is ColumnType.timestamp:
         return "timestamp (UTC)" if col.timezone_aware else "timestamp"
     if col.semantic_type:
@@ -58,8 +61,8 @@ def render(report: RunReport) -> str:
         lines += ["", "Header renames:"]
         lines += _table([[repr(o), "->", c] for o, c in renames])
 
-    lines += ["", "Columns:"]
-    rows = [["column", "type", "nulls", "cleanup"]]
+    lines += ["", "Columns:", f"  every column: {ALWAYS_APPLIED}"]
+    rows = [["column", "type", "nulls", "values changed"]]
     for col in report.schema_.columns:
         nulls = report.null_counts.get(col.name)
         rows.append(
@@ -67,7 +70,10 @@ def render(report: RunReport) -> str:
                 col.name,
                 _type_label(col),
                 "-" if nulls is None else f"{nulls:,}",
-                "; ".join(report.cleaning.get(col.name, [])),
+                ", ".join(
+                    f"{k}: {v:,}" for k, v in report.cleaning.get(col.name, {}).items()
+                )
+                or "-",
             ]
         )
     lines += _table(rows)

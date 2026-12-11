@@ -11,7 +11,7 @@ import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
-from neatload.clean import describe_cleaning, resolve_decimal_types
+from neatload.clean import resolve_decimal_types
 from neatload.ddl import DdlContext, get_dialect, render_sql
 from neatload.errors import AmbiguityError, ConfigError
 from neatload.io import prepass
@@ -119,7 +119,7 @@ def to_parquet(config: NeatloadConfig) -> RunResult:
             rows_written=run.rows_good,
             rows_rejected=rows_rejected,
             schema=schema,
-            cleaning={c.name: describe_cleaning(c) for c in schema.columns},
+            cleaning={name: s.cleanups for name, s in run.columns.items()},
             warnings=sniffed.warnings,
             ragged_rows=prep.ragged_count - prep.malformed_count,
             malformed_rows=prep.malformed_count,
