@@ -3,271 +3,262 @@
 Each file holds one problem, so a failing test points straight at it.
 company_x_orders.csv is the exception: it combines most of them.
 
-Run:  uv run python tests/fixtures/make_fixtures.py
+Run (PowerShell):  uv run python tests/fixtures/make_fixtures.py
 
-The output is deterministic, so the committed files can be regenerated and
-diffed. Expected types live in expected.py; this script checks every file it
-writes against them.
+The output is deterministic and committed; tests/test_fixtures.py checks that
+the committed files still match this script and expected.py.
 """
 
 from __future__ import annotations
 
 import csv
 import io
+from datetime import date, timedelta
 from pathlib import Path
 
-try:  # imported as a package (python -m tests.fixtures.make_fixtures, pytest)
-    from .expected import EXPECTED, EXPECTED_REJECTS, EXPECTED_ROW_COUNTS, NULL_TOKENS
+try:  # imported as a package (pytest, python -m tests.fixtures.make_fixtures)
+    from .expected import (
+        EXPECTED,
+        EXPECTED_HEADER_MAP,
+        EXPECTED_REJECTS,
+        EXPECTED_ROW_COUNTS,
+        NULL_TOKEN_VARIANTS,
+    )
 except ImportError:  # run as a script
-    from expected import EXPECTED, EXPECTED_REJECTS, EXPECTED_ROW_COUNTS, NULL_TOKENS
+    from expected import (  # type: ignore[no-redef]
+        EXPECTED,
+        EXPECTED_HEADER_MAP,
+        EXPECTED_REJECTS,
+        EXPECTED_ROW_COUNTS,
+        NULL_TOKEN_VARIANTS,
+    )
 
 DATA_DIR = Path(__file__).parent / "data"
+
+# Encoding of each file that is not plain UTF-8.
+ENCODINGS = {
+    "utf8_bom.csv": "utf-8-sig",
+    "cp1252.csv": "cp1252",
+    "company_x_orders.csv": "utf-8-sig",
+}
 
 Row = list[str]
 
 
-def _render(header: Row, rows: list[Row], newline: str = "\n") -> str:
-    buf = io.StringIO()
-    writer = csv.writer(buf, lineterminator=newline, quoting=csv.QUOTE_MINIMAL)
-    writer.writerow(header)
-    writer.writerows(rows)
-    return buf.getvalue()
-
-
 def _write(
+    out_dir: Path,
     name: str,
     header: Row,
     rows: list[Row],
     *,
-    encoding: str = "utf-8",
     newline: str = "\n",
-    raw_tail: str = "",
 ) -> None:
-    """Write header+rows with exact bytes. raw_tail is appended unescaped
-    (for malformed lines the csv module refuses to produce)."""
-    text = _render(header, rows, newline) + raw_tail
-    (DATA_DIR / name).write_bytes(text.encode(encoding))
+    """Write header + rows as exact bytes, in the encoding from ENCODINGS."""
+    buf = io.StringIO(newline="")
+    writer = csv.writer(buf, lineterminator=newline, quoting=csv.QUOTE_MINIMAL)
+    writer.writerow(header)
+    writer.writerows(rows)
+    data = buf.getvalue().encode(ENCODINGS.get(name, "utf-8"))
+    (out_dir / name).write_bytes(data)
+
+
+def _numbered(values: list[str]) -> list[Row]:
+    return [[str(i), v] for i, v in enumerate(values, start=1)]
 
 
 # --- one problem per file -------------------------------------------------
 
 
-def dates_mixed_iso_us() -> None:
-    _write(
-        "dates_mixed_iso_us.csv",
-        ["id", "order_date"],
-        [
-            ["1", "2024-01-15"],
-            ["2", "03/22/2024"],
-            ["3", "2024-02-29"],
-            ["4", "12/31/2023"],
-            ["5", "2024-07-04"],
-            ["6", "04/13/2024"],
-            ["7", "1/5/2024"],  # no zero padding
-            ["8", "2023-11-30"],
-        ],
-    )
+def dates_mixed_iso_us(out_dir: Path) -> None:
+    values = [
+        "2024-01-15",
+        "03/22/2024",  # second part > 12: month-first
+        "2024-02-29",
+        "12/31/2023",
+        "2024-07-04",
+        "04/13/2024",
+        "1/5/2024",  # no zero padding
+        "2023-11-30",
+    ]
+    _write(out_dir, "dates_mixed_iso_us.csv", ["id", "order_date"], _numbered(values))
 
 
-def dates_dd_mm() -> None:
-    _write(
-        "dates_dd_mm.csv",
-        ["id", "order_date"],
-        [
-            ["1", "15/01/2024"],  # day > 12
-            ["2", "03/02/2024"],
-            ["3", "29/02/2024"],  # day > 12, leap day
-            ["4", "31/12/2023"],
-            ["5", "01/07/2024"],
-            ["6", "13/04/2024"],
-            ["7", "05/11/2024"],
-            ["8", "20/06/2024"],
-        ],
-    )
+def dates_dd_mm(out_dir: Path) -> None:
+    values = [
+        "15/01/2024",  # first part > 12: day-first
+        "03/02/2024",
+        "29/02/2024",
+        "31/12/2023",
+        "01/07/2024",
+        "13/04/2024",
+        "05/11/2024",
+        "20/06/2024",
+    ]
+    _write(out_dir, "dates_dd_mm.csv", ["id", "order_date"], _numbered(values))
 
 
-def dates_ambiguous() -> None:
-    _write(
-        "dates_ambiguous.csv",
-        ["id", "order_date"],
-        [
-            ["1", "01/02/2024"],
-            ["2", "03/04/2024"],
-            ["3", "05/06/2024"],
-            ["4", "12/11/2023"],
-            ["5", "07/08/2024"],
-            ["6", "10/09/2024"],
-        ],
-    )
+def dates_ambiguous(out_dir: Path) -> None:
+    values = [
+        "01/02/2024",
+        "03/04/2024",
+        "05/06/2024",
+        "12/11/2023",
+        "07/08/2024",
+        "10/09/2024",
+    ]
+    _write(out_dir, "dates_ambiguous.csv", ["id", "order_date"], _numbered(values))
 
 
-def prices_us() -> None:
-    _write(
-        "prices_us.csv",
-        ["id", "price"],
-        [
-            ["1", "$12.00"],
-            ["2", "1,234.50"],
-            ["3", "(45.00)"],  # accounting negative
-            ["4", "$1,000,000.99"],
-            ["5", "0.99"],
-            ["6", "$(7.25)"],
-            ["7", "-3.50"],
-            ["8", " $ 19.99 "],  # padded, space after $
-            ["9", "100"],
-        ],
-    )
+def prices_us(out_dir: Path) -> None:
+    values = [
+        "$12.00",
+        "1,234.50",
+        "(45.00)",  # accounting negative
+        "$1,000,000.99",
+        "0.99",
+        "$(7.25)",
+        "-3.50",
+        " $ 19.99 ",  # padded, space after $
+        "100",
+    ]
+    _write(out_dir, "prices_us.csv", ["id", "price"], _numbered(values))
 
 
-def prices_european() -> None:
-    _write(
-        "prices_european.csv",
-        ["id", "price"],
-        [
-            ["1", "1.234,50"],
-            ["2", "12,00"],
-            ["3", "0,99"],
-            ["4", "1.000.000,00"],
-            ["5", "-45,00"],
-            ["6", "7,5"],
-            ["7", "999,99"],
-        ],
-    )
+def prices_european(out_dir: Path) -> None:
+    values = ["1.234,50", "12,00", "0,99", "1.000.000,00", "-45,00", "7,5", "999,99"]
+    _write(out_dir, "prices_european.csv", ["id", "price"], _numbered(values))
 
 
-def emails_messy() -> None:
-    _write(
-        "emails_messy.csv",
-        ["id", "email"],
-        [
-            ["1", "alice@example.com"],
-            ["2", "  Bob@Example.COM"],
-            ["3", "CAROL@EXAMPLE.COM  "],
-            ["4", "\tdave@example.org\t"],
-            ["5", " Eve.Smith@Mail.Example.net "],
-            ["6", "frank+orders@example.com"],
-        ],
-    )
+def emails_messy(out_dir: Path) -> None:
+    values = [
+        "alice@example.com",
+        "  Bob@Example.COM",
+        "CAROL@EXAMPLE.COM  ",
+        "\tdave@example.org\t",
+        " Eve.Smith@Mail.Example.net ",  # non-breaking space
+        "frank+orders@example.com",
+    ]
+    _write(out_dir, "emails_messy.csv", ["id", "email"], _numbered(values))
 
 
-def null_tokens() -> None:
+def null_tokens(out_dir: Path) -> None:
     rows = [["1", "5", "widget"], ["2", "10", "gadget"]]
-    for i, token in enumerate(NULL_TOKENS, start=3):
-        rows.append([str(i), token, token])
-    _write("null_tokens.csv", ["id", "quantity", "name"], rows)
+    rows += [[str(i), tok, tok] for i, tok in enumerate(NULL_TOKEN_VARIANTS, start=3)]
+    _write(out_dir, "null_tokens.csv", ["id", "quantity", "name"], rows)
 
 
-def zip_codes() -> None:
+def zip_codes(out_dir: Path) -> None:
+    values = ["02134", "00501", "90210", "07030", "10001", "01002"]
+    _write(out_dir, "zip_codes.csv", ["id", "zip"], _numbered(values))
+
+
+def utf8_bom(out_dir: Path) -> None:
     _write(
-        "zip_codes.csv",
-        ["id", "zip"],
-        [
-            ["1", "02134"],
-            ["2", "00501"],
-            ["3", "90210"],
-            ["4", "07030"],
-            ["5", "10001"],
-            ["6", "01002"],
-        ],
+        out_dir, "utf8_bom.csv", ["id", "name"], _numbered(["Zoë", "plain", "Ångström"])
     )
 
 
-def utf8_bom() -> None:
-    _write(
-        "utf8_bom.csv",
-        ["id", "name"],
-        [["1", "Zoë"], ["2", "plain"], ["3", "Ångström"]],
-        encoding="utf-8-sig",
-    )
+def cp1252(out_dir: Path) -> None:
+    values = ["café", "naïve", "price in €", "“smart quotes”"]
+    _write(out_dir, "cp1252.csv", ["id", "name"], _numbered(values))
 
 
-def cp1252() -> None:
-    _write(
-        "cp1252.csv",
-        ["id", "name"],
-        [["1", "café"], ["2", "naïve"], ["3", "price in €"], ["4", "“smart quotes”"]],
-        encoding="cp1252",
-    )
+def crlf(out_dir: Path) -> None:
+    rows = [
+        ["1", "alpha", "3"],
+        ["2", "beta", "7"],
+        ["3", "gamma", "0"],
+        ["4", "delta", "12"],
+    ]
+    _write(out_dir, "crlf.csv", ["id", "name", "quantity"], rows, newline="\r\n")
 
 
-def crlf() -> None:
-    _write(
-        "crlf.csv",
-        ["id", "name", "quantity"],
-        [["1", "alpha", "3"], ["2", "beta", "7"], ["3", "gamma", "0"], ["4", "delta", "12"]],
-        newline="\r\n",
-    )
+def ugly_headers(out_dir: Path) -> None:
+    rows = [
+        ["2024-01-15", "$12.00", "12.00", "Alice"],
+        ["2024-02-01", "$8.50", "8.50", "Bob"],
+        ["2024-03-10", "$100.00", "100.00", "Carol"],
+        ["2024-04-22", "$0.99", "0.99", "Dave"],
+    ]
+    header = list(EXPECTED_HEADER_MAP["ugly_headers.csv"])
+    _write(out_dir, "ugly_headers.csv", header, rows)
 
 
-def ugly_headers() -> None:
-    _write(
-        "ugly_headers.csv",
-        [" Order Date ", "Price ($)", "price", "Customer  NAME"],
-        [
-            ["2024-01-15", "$12.00", "12.00", "Alice"],
-            ["2024-02-01", "$8.50", "8.50", "Bob"],
-            ["2024-03-10", "$100.00", "100.00", "Carol"],
-            ["2024-04-22", "$0.99", "0.99", "Dave"],
-        ],
-    )
-
-
-def booleans() -> None:
-    _write(
-        "booleans.csv",
-        ["id", "active"],
-        [
-            ["1", "yes"],
-            ["2", "no"],
-            ["3", "Y"],
-            ["4", "N"],
-            ["5", "Yes"],
-            ["6", "NO"],
-            ["7", "y"],
-            ["8", "n"],
-        ],
-    )
+def booleans(out_dir: Path) -> None:
+    values = ["yes", "no", "Y", "N", "Yes", "NO", "y", "n"]
+    _write(out_dir, "booleans.csv", ["id", "active"], _numbered(values))
 
 
 # --- the combined file ----------------------------------------------------
 
+COMPANY_X_ROWS = 400
+_NAMES = [
+    "alice",
+    "bob",
+    "carol",
+    "dave",
+    "eve",
+    "frank",
+    "grace",
+    "heidi",
+    "ivan",
+    "judy",
+]
+_EMAIL_STYLES = [
+    "{}@example.com",
+    "  {}@Example.COM",
+    "{}@EXAMPLE.COM  ",
+    " {}@example.net ",
+    "{}@example.org",
+]
+_ZIPS = ["02134", "00501", "90210", "07030", "10001", "01002"]
+_BOOLS = ["yes", "Y", "no", "N", "Yes", "NO", "y", "n"]
+_NULLS = ["", "N/A", "null", "NA", "-", "--", "None", "#N/A", "nan"]
 
-def company_x_orders() -> None:
-    header = ["Order ID", " Order Date ", "Customer Email ", "Price ($)", "Qty", "ZIP", "Shipped?"]
-    rows = [
-        ["1001", "2024-01-15", "alice@example.com", "$12.00", "2", "02134", "yes"],
-        ["1002", "03/22/2024", "  Bob@Example.COM", "$1,234.50", "1", "00501", "Y"],
-        ["1003", "2024-02-29", "CAROL@EXAMPLE.COM  ", "(45.00)", "1", "90210", "no"],
-        ["1004", "12/31/2023", "dave@example.org", "$0.99", "N/A", "07030", "N"],
-        ["1005", "2024-03-01", "N/A", "$8.50", "3", "10001", "Yes"],
-        ["1006", "04/13/2024", " Eve@Example.net ", "$19.99", "4", "null", "NO"],
-        ["1007", "2024-04-02", "frank@example.com", "NULL", "1", "01002", "y"],
-        ["1008", "", "grace@example.com", "$5.00", "2", "02134", "n"],
-        ["1009", "2024-05-05", "heidi@example.com", "$(7.25)", "1", "00501", "-"],
-        ["1010", "06/15/2024", "  IVAN@example.com", "$250.00", "10", "90210", "yes"],
-        ["1011", "2024-06-30", "judy@example.com", "$1,000.00", "NA", "07030", "no"],
-        ["1012", "07/04/2024", "#N/A", "$3.10", "1", "10001", "Y"],
-        ["1013", "2024-13-45", "mallory@example.com", "$9.99", "1", "02134", "yes"],  # reject
-        ["1014", "2024-07-20", "niaj@Example.com", "$15.00", "2", "None", "N"],
-        ["1015", "08/19/2024", "olivia@example.com", "(12.50)", "1", "01002", "yes"],
-        ["1016", "2024-08-31", "peggy@example.com ", "$60.00", "6", "00501", "no"],
-        ["1017", "2024-09-01", "rupert@example.com", "twelve dollars", "1", "90210", "y"],  # reject
-        ["1018", "09/14/2024", "SYBIL@EXAMPLE.COM", "$42.00", "--", "07030", "n"],
-        ["1019", "2024-10-10", "trent@example.com", "$0.50", "50", "10001", "?"],
-        ["1020", "10/31/2024", "  victor@example.com  ", "$75.25", "3", "02134", "Yes"],
-        ["1022", "2024-11-11", "walter@example.com", "$11.11", "1", "01002", "nan"],
-        ["1023", "11/28/2024", "none", "$2,500.00", "1", "00501", "NO"],
-        ["1024", "2024-12-24", "yolanda@example.com", "$99.99", "2", "90210", "y"],
-    ]
-    # 1021 has too few fields; the csv module won't write that, so append raw.
-    _write(
-        "company_x_orders.csv",
-        header,
-        rows,
-        encoding="utf-8-sig",
-        newline="\r\n",
-        raw_tail="1021,2024-11-01,zed@example.com\r\n",
-    )
+
+def _null(i: int) -> str:
+    return _NULLS[i % len(_NULLS)]
+
+
+def _company_x_row(i: int) -> Row:
+    order_id = str(1001 + i)
+
+    day = date(2024, 1, 1) + timedelta(days=i)
+    order_date = day.strftime("%m/%d/%Y") if i % 3 == 1 else day.isoformat()
+    if i % 97 == 7:
+        order_date = _null(i)
+
+    name = _NAMES[i % len(_NAMES)]
+    email = _EMAIL_STYLES[i % len(_EMAIL_STYLES)].format(f"{name}{i}")
+    if i % 89 == 5:
+        email = _null(i)
+
+    amount = (i * 137) % 250_000 / 100
+    if i % 11 == 3:
+        price = f"({amount:.2f})"
+    elif i % 4 == 0:
+        price = f"${amount:,.2f}"
+    elif i % 4 == 1:
+        price = f"{amount:,.2f}"
+    else:
+        price = f"${amount:.2f}"
+    if i % 83 == 9:
+        price = _null(i)
+
+    qty = str(1 + i % 12) if i % 79 != 4 else _null(i)
+    zip_code = _ZIPS[i % len(_ZIPS)] if i % 71 != 2 else _null(i)
+    shipped = _BOOLS[i % len(_BOOLS)] if i % 73 != 6 else _null(i)
+    return [order_id, order_date, email, price, qty, zip_code, shipped]
+
+
+def company_x_orders(out_dir: Path) -> None:
+    rows = [_company_x_row(i) for i in range(COMPANY_X_ROWS)]
+    # One bad value per reject row (index = order_id - 1001).
+    rows[12][1] = "2024-13-45"
+    rows[16][3] = "twelve dollars"
+    rows[20][4] = "lots"
+    header = list(EXPECTED_HEADER_MAP["company_x_orders.csv"])
+    _write(out_dir, "company_x_orders.csv", header, rows, newline="\r\n")
 
 
 GENERATORS = [
@@ -287,28 +278,37 @@ GENERATORS = [
     company_x_orders,
 ]
 
-ENCODINGS = {"utf8_bom.csv": "utf-8-sig", "cp1252.csv": "cp1252", "company_x_orders.csv": "utf-8-sig"}
+
+def generate(out_dir: Path) -> None:
+    """Write every fixture into out_dir, then check it against expected.py."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for old in out_dir.glob("*.csv"):
+        old.unlink()
+    for gen in GENERATORS:
+        gen(out_dir)
+    check(out_dir)
 
 
-def _check() -> None:
-    """Make sure every written file agrees with expected.py."""
-    written = {p.name for p in DATA_DIR.glob("*.csv")}
-    assert written == set(EXPECTED), f"files vs EXPECTED differ: {written ^ set(EXPECTED)}"
+def check(out_dir: Path) -> None:
+    """Fail if the files in out_dir disagree with expected.py."""
+    written = {p.name for p in out_dir.glob("*.csv")}
+    assert written == set(EXPECTED), (
+        f"files vs EXPECTED differ: {sorted(written ^ set(EXPECTED))}"
+    )
     for name, types in EXPECTED.items():
-        text = (DATA_DIR / name).read_bytes().decode(ENCODINGS.get(name, "utf-8"))
-        header, *rows = list(csv.reader(io.StringIO(text, newline="")))
-        assert header == list(types), f"{name}: header {header} != {list(types)}"
-        good = len(rows) - len(EXPECTED_REJECTS.get(name, []))
+        text = (out_dir / name).read_bytes().decode(ENCODINGS.get(name, "utf-8"))
+        header, *rows = csv.reader(io.StringIO(text, newline=""))
+        raw_to_clean = EXPECTED_HEADER_MAP.get(name, {h: h for h in header})
+        assert header == list(raw_to_clean), f"{name}: raw header {header}"
+        assert list(raw_to_clean.values()) == list(types), (
+            f"{name}: clean names != EXPECTED"
+        )
+        good = len(rows) - len(EXPECTED_REJECTS.get(name, {}))
         assert good == EXPECTED_ROW_COUNTS[name], f"{name}: {good} good rows"
 
 
 def main() -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    for old in DATA_DIR.glob("*.csv"):
-        old.unlink()
-    for gen in GENERATORS:
-        gen()
-    _check()
+    generate(DATA_DIR)
     print(f"wrote {len(GENERATORS)} fixtures to {DATA_DIR}")
 
 

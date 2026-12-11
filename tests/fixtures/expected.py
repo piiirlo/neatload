@@ -1,95 +1,126 @@
-"""Expected column types for each generated fixture in tests/fixtures/data/.
+"""What neatload should make of each fixture in tests/fixtures/data/.
 
-Keys of EXPECTED are file names; values map the column header *exactly as it
-appears in the raw file* (padding and case included) to the type neatload
-should infer for it.
+EXPECTED maps file name -> {clean column name -> inferred type}. Clean names
+follow the header rule in CLAUDE.md (strip, lowercase, snake_case, drop junk,
+dedupe as price, price_2). For files whose raw headers are not already clean,
+EXPECTED_HEADER_MAP gives raw -> clean in file order.
 
-Type vocabulary:
-    "string"  - free text; also anything that must not be coerced
-                (zip codes with leading zeros, fully ambiguous dates)
-    "int"     - whole numbers
-    "decimal" - money / fixed-point numbers
-    "bool"    - yes/no style flags
-    "date"    - calendar dates
+Types use the sniff order from CLAUDE.md:
+    boolean, integer, decimal, date, timestamp, string
 """
 
-TYPES = frozenset({"string", "int", "decimal", "bool", "date"})
+TYPES = ("boolean", "integer", "decimal", "date", "timestamp", "string")
 
-# Every token that must be read as null. Matching is exact after stripping
-# surrounding whitespace.
-NULL_TOKENS = (
+# The null tokens from CLAUDE.md. Matching is case-insensitive after strip
+# (and after U+00A0 is turned into a normal space).
+NULL_TOKENS = ("", "na", "n/a", "null", "none", "nan", "-", "--", "#n/a")
+
+# Spellings written to null_tokens.csv: every token, several casings, and
+# padded forms. Every one of these must load as NULL.
+NULL_TOKEN_VARIANTS = (
     "",
-    "NA",
-    "N/A",
-    "n/a",
+    "   ",
     "na",
-    "NULL",
+    "NA",
+    "Na",
+    "n/a",
+    "N/A",
     "null",
+    "NULL",
     "Null",
-    "None",
     "none",
-    "NaN",
+    "None",
+    "NONE",
     "nan",
-    "#N/A",
+    "NaN",
+    "NAN",
     "-",
     "--",
-    "?",
+    "#n/a",
+    "#N/A",
+    "  null  ",
+    " NA ",
+    "\tNone\t",
 )
 
 EXPECTED: dict[str, dict[str, str]] = {
-    # ISO and MM/DD/YYYY in one column; MM/DD rows include days > 12.
-    "dates_mixed_iso_us.csv": {"id": "int", "order_date": "date"},
-    # DD/MM/YYYY; some days > 12 so the order can be proven.
-    "dates_dd_mm.csv": {"id": "int", "order_date": "date"},
-    # Every part <= 12: day/month order can't be determined, so this stays text.
-    "dates_ambiguous.csv": {"id": "int", "order_date": "string"},
-    # $, thousands commas, and accounting negatives such as (45.00).
-    "prices_us.csv": {"id": "int", "price": "decimal"},
-    # 1.234,50 style: dot for thousands, comma for decimals.
-    "prices_european.csv": {"id": "int", "price": "decimal"},
-    # Padding and mixed case; values should be trimmed and lowercased.
-    "emails_messy.csv": {"id": "int", "email": "string"},
-    # Each NULL_TOKENS entry appears in every non-id column.
-    "null_tokens.csv": {"id": "int", "quantity": "int", "name": "string"},
-    # Leading zeros must survive.
-    "zip_codes.csv": {"id": "int", "zip": "string"},
-    # UTF-8 with a byte-order mark: the first header must be "id", not "﻿id".
-    "utf8_bom.csv": {"id": "int", "name": "string"},
-    # cp1252 bytes (café, naïve, €), not valid UTF-8.
-    "cp1252.csv": {"id": "int", "name": "string"},
+    # ISO and %m/%d/%Y in one column; some second parts > 12, so month-first.
+    "dates_mixed_iso_us.csv": {"id": "integer", "order_date": "date"},
+    # %d/%m/%Y; some first parts > 12, so day-first.
+    "dates_dd_mm.csv": {"id": "integer", "order_date": "date"},
+    # Every part <= 12. Auto mode must exit 2 (see EXPECTED_EXIT_CODES);
+    # with --date-order mdy or dmy it is a date.
+    "dates_ambiguous.csv": {"id": "integer", "order_date": "date"},
+    # $, thousands commas, (45.00) negatives.
+    "prices_us.csv": {"id": "integer", "price": "decimal"},
+    # 1.234,50 style; decimal separator detected per column.
+    "prices_european.csv": {"id": "integer", "price": "decimal"},
+    # Padded and mixed case; tagged email and lowercased.
+    "emails_messy.csv": {"id": "integer", "email": "string"},
+    # Every NULL_TOKEN_VARIANTS entry in both non-id columns.
+    "null_tokens.csv": {"id": "integer", "quantity": "integer", "name": "string"},
+    # Leading zeros: must stay string.
+    "zip_codes.csv": {"id": "integer", "zip": "string"},
+    # UTF-8 with BOM: first column must be "id", not "﻿id".
+    "utf8_bom.csv": {"id": "integer", "name": "string"},
+    # cp1252 (café, naïve, €, curly quotes): not valid UTF-8.
+    "cp1252.csv": {"id": "integer", "name": "string"},
     # \r\n line endings.
-    "crlf.csv": {"id": "int", "name": "string", "quantity": "int"},
-    # Padded, punctuated and near-duplicate headers.
+    "crlf.csv": {"id": "integer", "name": "string", "quantity": "integer"},
+    # Padded, punctuated and duplicate-after-cleaning headers.
     "ugly_headers.csv": {
-        " Order Date ": "date",
-        "Price ($)": "decimal",
+        "order_date": "date",
         "price": "decimal",
-        "Customer  NAME": "string",
+        "price_2": "decimal",
+        "customer_name": "string",
     },
     # yes/no/Y/N in mixed case.
-    "booleans.csv": {"id": "int", "active": "bool"},
-    # Most of the above together (UTF-8 BOM, CRLF, ugly headers, mixed dates,
-    # $ and (x) prices, messy emails, null tokens, zips, booleans), plus rows
-    # that belong in rejects.
+    "booleans.csv": {"id": "integer", "active": "boolean"},
+    # UTF-8 BOM + CRLF + ugly headers + mixed ISO/US dates + $ and (x)
+    # prices + messy emails + null tokens + zips + yes/no flags, and three
+    # rows that must go to rejects.
     "company_x_orders.csv": {
-        "Order ID": "int",
-        " Order Date ": "date",
-        "Customer Email ": "string",
-        "Price ($)": "decimal",
-        "Qty": "int",
-        "ZIP": "string",
-        "Shipped?": "bool",
+        "order_id": "integer",
+        "order_date": "date",
+        "customer_email": "string",
+        "price": "decimal",
+        "qty": "integer",
+        "zip": "string",
+        "shipped": "boolean",
     },
 }
 
-# Rows that can't be loaded, given by their "Order ID" value. Each has exactly
-# one problem.
-EXPECTED_REJECTS: dict[str, list[str]] = {
-    "company_x_orders.csv": [
-        "1013",  # impossible date 2024-13-45
-        "1017",  # price "twelve dollars"
-        "1021",  # too few fields
-    ],
+EXPECTED_HEADER_MAP: dict[str, dict[str, str]] = {
+    "ugly_headers.csv": {
+        " Order Date ": "order_date",
+        "Price ($)": "price",
+        "price": "price_2",
+        "Customer  NAME": "customer_name",
+    },
+    "company_x_orders.csv": {
+        "Order ID": "order_id",
+        " Order Date ": "order_date",
+        "Customer Email ": "customer_email",
+        "Price ($)": "price",
+        "Qty": "qty",
+        "ZIP": "zip",
+        "Shipped?": "shipped",
+    },
+}
+
+# Columns that must get semantic_type="email" (and so be lowercased).
+EXPECTED_SEMANTIC: dict[str, dict[str, str]] = {
+    "emails_messy.csv": {"email": "email"},
+    "company_x_orders.csv": {"customer_email": "email"},
+}
+
+# Rows that must go to rejects, by order_id -> the column that fails.
+EXPECTED_REJECTS: dict[str, dict[str, str]] = {
+    "company_x_orders.csv": {
+        "1013": "order_date",  # 2024-13-45
+        "1017": "price",  # "twelve dollars"
+        "1021": "qty",  # "lots"
+    },
 }
 
 # Good rows each file should load (rejects excluded).
@@ -100,12 +131,18 @@ EXPECTED_ROW_COUNTS: dict[str, int] = {
     "prices_us.csv": 9,
     "prices_european.csv": 7,
     "emails_messy.csv": 6,
-    "null_tokens.csv": len(NULL_TOKENS) + 2,
+    "null_tokens.csv": len(NULL_TOKEN_VARIANTS) + 2,
     "zip_codes.csv": 6,
     "utf8_bom.csv": 3,
     "cp1252.csv": 4,
     "crlf.csv": 4,
     "ugly_headers.csv": 4,
     "booleans.csv": 8,
-    "company_x_orders.csv": 21,
+    # 400 rows, 3 rejects: 0.75%, under the default --max-reject-rate 0.01.
+    "company_x_orders.csv": 397,
+}
+
+# Exit codes in default (auto) mode; files not listed should exit 0.
+EXPECTED_EXIT_CODES: dict[str, int] = {
+    "dates_ambiguous.csv": 2,
 }
