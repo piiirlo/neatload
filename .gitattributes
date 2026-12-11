@@ -1,0 +1,2 @@
+# Fixture CSVs test exact bytes (BOM, CRLF, cp1252): never convert them.
+tests/fixtures/data/** -text
