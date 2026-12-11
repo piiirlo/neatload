@@ -461,6 +461,7 @@ def test_parse_timestamp(value: str, expected: datetime, aware: bool) -> None:
         "10:30",
         "01/15/2024 10:30",
         "2024-01-15T10:00+25:00",
+        "2024-01-15T10:00+01:99",
     ],
 )
 def test_parse_timestamp_rejects(value: str) -> None:

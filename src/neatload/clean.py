@@ -12,7 +12,7 @@ from collections.abc import Iterable
 import polars as pl
 
 from neatload.errors import AmbiguityError
-from neatload.models import ColumnSpec, ColumnType, DecimalSep, TableSchema
+from neatload.models import ColumnSpec, ColumnType, DateOrder, DecimalSep, TableSchema
 from neatload.rules import CURRENCY_CODES, CURRENCY_SYMBOLS
 
 MAX_DECIMAL_DIGITS = 38
@@ -107,12 +107,26 @@ def resolve_decimal_types(
     if not decimals:
         return schema
     tokens = list(null_tokens)
+    # Stage it: compute each column's number text once, then its lengths, then
+    # aggregate. Repeating the regex-heavy expression inside every aggregation
+    # made this 7x slower on a 50 MB file.
+    nums = [
+        decimal_text_expr(text_expr(c, tokens), c.decimal_sep or ".").alias(f"num_{i}")
+        for i, c in enumerate(decimals)
+    ]
+    lengths = []
+    for i in range(len(decimals)):
+        num = pl.col(f"num_{i}")
+        lengths += [
+            num.str.extract(r"^-?([0-9]+)", 1).str.len_chars().alias(f"int_len_{i}"),
+            pl.when(num.is_not_null())
+            .then(num.str.extract(r"\.([0-9]+)$", 1).str.len_chars().fill_null(0))
+            .alias(f"frac_len_{i}"),
+        ]
     aggs: list[pl.Expr] = []
-    for i, col in enumerate(decimals):
-        num = decimal_text_expr(text_expr(col, tokens), col.decimal_sep or ".")
-        int_len = num.str.extract(r"^-?([0-9]+)", 1).str.len_chars()
-        frac_len = pl.when(num.is_not_null()).then(
-            num.str.extract(r"\.([0-9]+)$", 1).str.len_chars().fill_null(0)
+    for i in range(len(decimals)):
+        num, int_len, frac_len = (
+            pl.col(f"{k}_{i}") for k in ("num", "int_len", "frac_len")
         )
         aggs += [
             int_len.max().alias(f"int_{i}"),
@@ -120,7 +134,9 @@ def resolve_decimal_types(
             num.get(int_len.arg_max()).alias(f"int_ex_{i}"),
             num.get(frac_len.arg_max()).alias(f"frac_ex_{i}"),
         ]
-    row = lf.select(aggs).collect().row(0, named=True)
+    row = (
+        lf.select(nums).with_columns(lengths).select(aggs).collect().row(0, named=True)
+    )
 
     updated: dict[str, ColumnSpec] = {}
     for i, col in enumerate(decimals):
@@ -143,6 +159,158 @@ def resolve_decimal_types(
 def decimal_expr(spec: ColumnSpec, null_tokens: Iterable[str]) -> pl.Expr:
     """Typed Decimal value. Call resolve_decimal_types first, so precision and
     scale fit every value in the file and the cast never rounds."""
-    assert spec.precision is not None and spec.scale is not None
-    num = decimal_text_expr(text_expr(spec, null_tokens), spec.decimal_sep or ".")
-    return num.cast(pl.Decimal(spec.precision, spec.scale), strict=False)
+    return typed_expr(spec, text_expr(spec, null_tokens))
+
+
+# --- the other types (all built from the cleaned text) --------------------
+
+_BOOLEANS = {
+    **dict.fromkeys(["true", "yes", "y", "t", "1"], True),
+    **dict.fromkeys(["false", "no", "n", "f", "0"], False),
+}
+
+
+def boolean_expr(text: pl.Expr) -> pl.Expr:
+    # 1/0 are fine here: the sniffer only picks boolean for 1/0 next to words.
+    return text.str.to_lowercase().replace_strict(
+        _BOOLEANS, default=None, return_dtype=pl.Boolean
+    )
+
+
+def integer_expr(text: pl.Expr, decimal_sep: DecimalSep) -> pl.Expr:
+    thousands = "," if decimal_sep == "." else "."
+    t = re.escape(thousands)
+    pattern = rf"^[+-]?(?:0|[1-9][0-9]*|[1-9][0-9]{{0,2}}(?:{t}[0-9]{{3}})+)$"  # no leading zeros
+    digits = text.str.replace_all(thousands, "", literal=True).str.strip_prefix("+")
+    return pl.when(text.str.contains(pattern)).then(digits.cast(pl.Int64, strict=False))
+
+
+_MONTHS = {
+    m: f"{i:02d}"
+    for i, m in enumerate(
+        [
+            "jan",
+            "feb",
+            "mar",
+            "apr",
+            "may",
+            "jun",
+            "jul",
+            "aug",
+            "sep",
+            "oct",
+            "nov",
+            "dec",
+        ],
+        start=1,
+    )
+}
+
+
+def _iso_date(year: pl.Expr, month: pl.Expr, day: pl.Expr) -> pl.Expr:
+    # Zero-pad the parts ourselves instead of trusting the parser to be lenient.
+    iso = pl.concat_str(
+        [year, pl.lit("-"), month.str.zfill(2), pl.lit("-"), day.str.zfill(2)]
+    )
+    return iso.str.to_date("%Y-%m-%d", strict=False)
+
+
+def date_expr(text: pl.Expr, order: DateOrder | None) -> pl.Expr:
+    """Try every date format and coalesce. Year-last values use the column's
+    day/month order; with no order they never parse."""
+
+    def groups(pattern: str) -> tuple[pl.Expr, pl.Expr, pl.Expr]:
+        g = text.str.extract_groups(pattern)
+        return g.struct.field("1"), g.struct.field("2"), g.struct.field("3")
+
+    candidates = []
+    for sep in ("-", "/"):  # year first: ISO and %Y/%m/%d
+        y, m, d = groups(
+            rf"^([0-9]{{4}}){re.escape(sep)}([0-9]{{1,2}}){re.escape(sep)}([0-9]{{1,2}})$"
+        )
+        candidates.append(_iso_date(y, m, d))
+    if order in (DateOrder.mdy, DateOrder.dmy):
+        for sep in ("/", "-", "."):  # year last
+            s = re.escape(sep)
+            a, b, y = groups(rf"^([0-9]{{1,2}}){s}([0-9]{{1,2}}){s}([0-9]{{4}})$")
+            month, day = (a, b) if order is DateOrder.mdy else (b, a)
+            candidates.append(_iso_date(y, month, day))
+
+    def month_number(name: pl.Expr) -> pl.Expr:
+        return name.str.to_lowercase().replace_strict(
+            _MONTHS, default=None, return_dtype=pl.String
+        )
+
+    mon, d, y = groups(r"^([A-Za-z]{3})\s+([0-9]{1,2})\s+([0-9]{4})$")  # %b %d %Y
+    candidates.append(_iso_date(y, month_number(mon), d))
+    d, mon, y = groups(r"^([0-9]{1,2})\s+([A-Za-z]{3})\s+([0-9]{4})$")  # %d %b %Y
+    candidates.append(_iso_date(y, month_number(mon), d))
+    return pl.coalesce(candidates)
+
+
+_TIMESTAMP = (
+    r"^([0-9]{4})-([0-9]{1,2})-([0-9]{1,2})[Tt ]([0-9]{1,2}):([0-9]{2})"
+    r"(?::([0-9]{2})(?:\.([0-9]{1,6}))?)?\s*(?:([Zz])|([+-])([0-9]{2})(?::?([0-9]{2}))?)?$"
+)
+
+
+def timestamp_expr(text: pl.Expr, timezone_aware: bool) -> pl.Expr:
+    """ISO 8601 timestamps. In an aware column, values with an offset are
+    converted to UTC and values without one fail; in a naive column it's the
+    other way round (the sniffer made the same split)."""
+    g = text.str.extract_groups(_TIMESTAMP)
+    f = g.struct.field
+    canonical = pl.concat_str(
+        [
+            f("1"), pl.lit("-"), f("2").str.zfill(2), pl.lit("-"), f("3").str.zfill(2),
+            pl.lit(" "), f("4").str.zfill(2), pl.lit(":"), f("5"), pl.lit(":"),
+            f("6").fill_null("00"), pl.lit("."), f("7").fill_null("0").str.pad_end(6, "0"),
+        ]
+    )  # fmt: skip
+    has_offset = f("8").is_not_null() | f("9").is_not_null()
+    if not timezone_aware:
+        naive = canonical.str.to_datetime(
+            "%Y-%m-%d %H:%M:%S%.f", time_unit="us", strict=False
+        )
+        return pl.when(~has_offset).then(naive)
+    offset = (
+        pl.when(f("8").is_not_null())
+        .then(pl.lit("+00:00"))
+        .otherwise(
+            pl.concat_str([f("9"), f("10"), pl.lit(":"), f("11").fill_null("00")])
+        )
+    )
+    aware = pl.concat_str([canonical, offset]).str.to_datetime(
+        "%Y-%m-%d %H:%M:%S%.f%:z", time_unit="us", time_zone="UTC", strict=False
+    )
+    return pl.when(has_offset).then(aware)
+
+
+def typed_expr(spec: ColumnSpec, text: pl.Expr) -> pl.Expr:
+    """The column's typed value, from its cleaned text (see text_expr)."""
+    match spec.type:
+        case ColumnType.string:
+            expr = text.str.to_lowercase() if spec.semantic_type == "email" else text
+        case ColumnType.boolean:
+            expr = boolean_expr(text)
+        case ColumnType.integer:
+            expr = integer_expr(text, spec.decimal_sep or ".")
+        case ColumnType.decimal:
+            assert spec.precision is not None and spec.scale is not None, (
+                "resolve first"
+            )
+            num = decimal_text_expr(text, spec.decimal_sep or ".")
+            expr = num.cast(pl.Decimal(spec.precision, spec.scale), strict=False)
+        case ColumnType.date:
+            expr = date_expr(text, spec.date_order)
+        case ColumnType.timestamp:
+            expr = timestamp_expr(text, bool(spec.timezone_aware))
+    return expr.alias(spec.name)
+
+
+def clean(
+    lf: pl.LazyFrame, schema: TableSchema, null_tokens: Iterable[str]
+) -> pl.LazyFrame:
+    """Every schema column replaced by its typed value; other columns kept."""
+    tokens = list(null_tokens)
+    return lf.with_columns(typed_expr(c, text_expr(c, tokens)) for c in schema.columns)

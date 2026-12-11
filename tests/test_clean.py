@@ -8,20 +8,33 @@ import pytest
 
 from neatload.clean import (
     DecimalTooWideError,
+    boolean_expr,
+    date_expr,
     decimal_expr,
     decimal_text_expr,
+    integer_expr,
     resolve_decimal_types,
     text_expr,
+    timestamp_expr,
+    typed_expr,
 )
 from neatload.io import prepass
 from neatload.models import (
     ColumnSpec,
     ColumnType,
+    DateOrder,
     DecimalSep,
     NeatloadConfig,
     TableSchema,
 )
-from neatload.rules import NULL_TOKENS, parse_decimal
+from neatload.rules import (
+    NULL_TOKENS,
+    parse_bool,
+    parse_date,
+    parse_decimal,
+    parse_int,
+    parse_timestamp,
+)
 from neatload.sniff import sniff
 
 
@@ -147,3 +160,99 @@ def test_no_decimal_columns_is_a_no_op() -> None:
     assert (
         resolve_decimal_types(pl.LazyFrame({"a": ["x"]}), schema, NULL_TOKENS) is schema
     )
+
+
+# --- parity: every type ---------------------------------------------------
+
+BOOL_CORPUS = [
+    "yes",
+    "No",
+    "Y",
+    "n",
+    "TRUE",
+    "false",
+    "t",
+    "F",
+    "1",
+    "0",
+    "yess",
+    "2",
+    "maybe",
+]
+INT_CORPUS = [
+    "0", "42", "-7", "+3", "1,234", "1,234,567", "1.234", "02134", "-007", "12.5", "1,23",
+    "12,34,567", "1 234", "- 5", "abc", "",
+]  # fmt: skip
+DATE_CORPUS = [
+    "2024-01-15", "2024-1-5", "2024/03/09", "1/5/2024", "03/22/2024", "22/03/2024", "5-1-2024",
+    "12-11-2026", "1.13.2026", "13.1.2026", "Jan 5 2024", "5 jan 2024", "5 Foo 2024",
+    "2024-13-45", "2024-02-30", "2024-02-29", "2023-02-29", "TBD", "1/5/24", "01/02-2024",
+    "2024-01-15T10:00", "31/04/2024",
+]  # fmt: skip
+TS_CORPUS = [
+    "2024-01-15T10:30:00", "2024-01-15 10:30", "2024-1-5 7:05:09.5", "2024-01-15T10:30:00Z",
+    "2024-01-15T12:30:00+02:00", "2024-01-15T05:30:00-0500", "2024-01-15T10:30+05",
+    "2024-01-15 10:30:00.123456z", "2024-01-15", "2024-01-15T25:00", "2024-02-30 10:00",
+    "10:30", "2024-01-15T10:00+25:00", "2024-01-15T10:00+01:99", "2024-01-15T10:61",
+]  # fmt: skip
+
+
+def test_boolean_parity() -> None:
+    got = _apply(boolean_expr(pl.col("v")).alias("v"), BOOL_CORPUS)
+    assert got == [parse_bool(v, allow_numeric=True) for v in BOOL_CORPUS]
+
+
+@pytest.mark.parametrize("decimal_sep", [".", ","])
+def test_integer_parity(decimal_sep: DecimalSep) -> None:
+    thousands = "," if decimal_sep == "." else "."
+    got = _apply(integer_expr(pl.col("v"), decimal_sep).alias("v"), INT_CORPUS)
+    assert got == [parse_int(v, thousands_sep=thousands) for v in INT_CORPUS]
+
+
+def test_integer_overflow_fails_instead_of_wrapping() -> None:
+    assert _apply(integer_expr(pl.col("v"), ".").alias("v"), ["9" * 20]) == [None]
+
+
+@pytest.mark.parametrize("order", [DateOrder.mdy, DateOrder.dmy, None])
+def test_date_parity(order: DateOrder | None) -> None:
+    got = _apply(date_expr(pl.col("v"), order).alias("v"), DATE_CORPUS)
+    for value, actual in zip(DATE_CORPUS, got, strict=True):
+        assert actual == parse_date(value, order), f"{value!r} with order {order}"
+
+
+@pytest.mark.parametrize("aware", [True, False])
+def test_timestamp_parity(aware: bool) -> None:
+    # Compare as naive UTC: turning UTC values into Python objects needs tzdata.
+    expr = timestamp_expr(pl.col("v"), aware).dt.replace_time_zone(None).alias("v")
+    got = _apply(expr, TS_CORPUS)
+    for value, actual in zip(TS_CORPUS, got, strict=True):
+        parsed = parse_timestamp(value)
+        expected = None
+        if parsed is not None and parsed[1] is aware:
+            expected = parsed[0].replace(tzinfo=None)
+        assert actual == expected, (
+            f"{value!r} in a {'aware' if aware else 'naive'} column"
+        )
+
+
+def test_aware_column_dtype_is_utc() -> None:
+    df = pl.DataFrame({"v": ["2024-01-15T12:30:00+02:00"]})
+    assert df.select(timestamp_expr(pl.col("v"), True)).dtypes == [
+        pl.Datetime("us", "UTC")
+    ]
+
+
+def test_email_columns_are_lowercased_and_others_are_not() -> None:
+    email = ColumnSpec(
+        name="v", original_name="v", type=ColumnType.string, semantic_type="email"
+    )
+    values = ["  Bob@Example.COM ", "N/A"]
+    assert _apply(typed_expr(email, text_expr(email, NULL_TOKENS)), values) == [
+        "bob@example.com",
+        None,
+    ]
+    plain = _string_spec()
+    assert _apply(typed_expr(plain, text_expr(plain, NULL_TOKENS)), values) == [
+        "Bob@Example.COM",
+        None,
+    ]

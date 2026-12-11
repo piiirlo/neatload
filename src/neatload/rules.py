@@ -410,6 +410,8 @@ def parse_timestamp(value: str) -> tuple[datetime, bool] | None:
                 sign = -1 if offset[0] == "-" else 1
                 digits = offset[1:].replace(":", "")
                 hours, minutes = int(digits[:2]), int(digits[2:] or 0)
+                if minutes > 59:
+                    return None
                 tz = timezone(sign * timedelta(hours=hours, minutes=minutes))
         ts = datetime(year, month, day, hour, minute, second, micro, tzinfo=tz)
     except ValueError:  # impossible date/time, or an offset of 24h or more
