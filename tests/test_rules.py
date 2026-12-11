@@ -285,8 +285,11 @@ def test_decimal_precision_capped_at_38() -> None:
         ("1/5/2024", DateOrder.mdy, date(2024, 1, 5)),
         ("1/5/2024", DateOrder.dmy, date(2024, 5, 1)),
         ("03/22/2024", DateOrder.mdy, date(2024, 3, 22)),
-        ("5-1-2024", None, date(2024, 1, 5)),
-        ("5.1.2024", None, date(2024, 1, 5)),
+        ("5-1-2024", DateOrder.dmy, date(2024, 1, 5)),
+        ("5.1.2024", DateOrder.dmy, date(2024, 1, 5)),
+        ("12-11-2026", DateOrder.mdy, date(2026, 12, 11)),
+        ("12-11-2026", DateOrder.dmy, date(2026, 11, 12)),
+        ("1.13.2026", DateOrder.mdy, date(2026, 1, 13)),
         ("Jan 5 2024", None, date(2024, 1, 5)),
         ("5 jan 2024", None, date(2024, 1, 5)),
     ],
@@ -297,10 +300,20 @@ def test_parse_date(value: str, order: DateOrder | None, expected: date) -> None
 
 @pytest.mark.parametrize(
     "value",
-    ["2024-13-45", "2024-02-30", "TBD", "03/22/2024", "1/5/24", "2024-01-15T10:00"],
+    [
+        "2024-13-45",
+        "2024-02-30",
+        "TBD",
+        "03/22/2024",
+        "12-11-2026",
+        "5.1.2024",
+        "1/5/24",
+        "2024-01-15T10:00",
+        "01/02-2024",
+    ],
 )
 def test_parse_date_rejects(value: str) -> None:
-    # 03/22/2024 fails because no slash order was given.
+    # Year-last values fail because no day/month order was given.
     assert parse_date(value, None) is None
 
 
@@ -352,7 +365,36 @@ def test_date_order_ignores_nulls_and_iso() -> None:
     assert decide_date_order(["2024-01-01", "N/A", ""], "d") is None
 
 
-def test_dash_and_dot_dates_do_not_vote_on_slash_order() -> None:
-    # 13-01-2024 is day-first by format; it doesn't make slash values day-first.
-    with pytest.raises(AmbiguousDateOrderError):
-        decide_date_order(["13-01-2024", "01/02/2024"], "d")
+def test_dash_us_fixture_is_month_first() -> None:
+    values = read_column("dates_dash_us.csv", "order_date")
+    order = decide_date_order(values, "order_date")
+    assert order is DateOrder.mdy
+    assert parse_date("12-11-2026", order) == date(2026, 12, 11)
+    assert None not in [parse_date(v, order) for v in values]
+
+
+@pytest.mark.parametrize(
+    ("values", "order"),
+    [
+        (["12-11-2026", "01-13-2026"], DateOrder.mdy),  # dash, second part > 12
+        (["12.11.2026", "13.01.2026"], DateOrder.dmy),  # dot, first part > 12
+        (["13-01-2024", "01/02/2024"], DateOrder.dmy),  # separators vote together
+    ],
+)
+def test_every_year_last_separator_votes(values: list[str], order: DateOrder) -> None:
+    assert decide_date_order(values, "d") is order
+
+
+@pytest.mark.parametrize("values", [["12-11-2026", "01-02-2026"], ["05.06.2024"]])
+def test_ambiguous_dash_and_dot_dates_raise(values: list[str]) -> None:
+    with pytest.raises(AmbiguousDateOrderError, match="--date-order"):
+        decide_date_order(values, "d")
+
+
+def test_dash_and_dot_conflict_raises() -> None:
+    with pytest.raises(ConflictingDateOrderError):
+        decide_date_order(["13-01-2024", "01.20.2024"], "d")
+
+
+def test_year_first_dates_never_vote() -> None:
+    assert decide_date_order(["2024-01-25", "2024/12/31", "2024-1-5"], "d") is None

@@ -282,8 +282,9 @@ _MONTHS = {
 }
 # Parts are \d{1,2}, so unpadded dates parse without relying on a lenient parser.
 _YMD = re.compile(r"(\d{4})([-/])(\d{1,2})\2(\d{1,2})")  # ISO and %Y/%m/%d
-_SLASH = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4})")  # order decided per column
-_DMY_DASH_DOT = re.compile(r"(\d{1,2})([-.])(\d{1,2})\2(\d{4})")  # %d-%m-%Y, %d.%m.%Y
+# Year last with / - or . (one separator per value): day/month order is decided
+# per column by decide_date_order, never per value.
+_YEAR_LAST = re.compile(r"(\d{1,2})([/.-])(\d{1,2})\2(\d{4})")
 _MON_D_Y = re.compile(r"([A-Za-z]{3})\s+(\d{1,2})\s+(\d{4})")  # %b %d %Y
 _D_MON_Y = re.compile(r"(\d{1,2})\s+([A-Za-z]{3})\s+(\d{4})")  # %d %b %Y
 
@@ -298,20 +299,19 @@ def _make_date(year: int, month: int | None, day: int) -> date | None:
 
 
 def parse_date(value: str, order: DateOrder | None) -> date | None:
-    """Parse one date. order applies to dd/dd/yyyy values only (mdy or dmy);
-    with None or another order those return None."""
+    """Parse one date. order applies to year-last values (dd/dd/yyyy,
+    dd-dd-yyyy, dd.dd.yyyy) and must be mdy or dmy; otherwise those return
+    None. Year-first values (ISO, yyyy/mm/dd) ignore order."""
     s = clean_text(value)
     if m := _YMD.fullmatch(s):
         return _make_date(int(m[1]), int(m[3]), int(m[4]))
-    if m := _SLASH.fullmatch(s):
-        a, b, year = int(m[1]), int(m[2]), int(m[3])
+    if m := _YEAR_LAST.fullmatch(s):
+        a, b, year = int(m[1]), int(m[3]), int(m[4])
         if order is DateOrder.mdy:
             return _make_date(year, a, b)
         if order is DateOrder.dmy:
             return _make_date(year, b, a)
         return None
-    if m := _DMY_DASH_DOT.fullmatch(s):
-        return _make_date(int(m[4]), int(m[3]), int(m[1]))
     if m := _MON_D_Y.fullmatch(s):
         return _make_date(int(m[3]), _MONTHS.get(m[1].lower()), int(m[2]))
     if m := _D_MON_Y.fullmatch(s):
@@ -320,35 +320,35 @@ def parse_date(value: str, order: DateOrder | None) -> date | None:
 
 
 class AmbiguousDateOrderError(AmbiguityError):
-    """Every slash date in the column fits both day-first and month-first."""
+    """Every year-last date in the column fits both day-first and month-first."""
 
 
 class ConflictingDateOrderError(AmbiguityError):
-    """The column has proof of day-first and of month-first slash dates."""
+    """The column has proof of day-first and of month-first year-last dates."""
 
 
 def decide_date_order(
     values: Iterable[str], column: str, requested: DateOrder = DateOrder.auto
 ) -> DateOrder | None:
-    """Pick the day/month order for a column's dd/dd/yyyy values.
+    """Pick the day/month order for a column's year-last values (/ - or .).
 
     An explicit --date-order wins. In auto mode: a first part > 12 proves
     day-first, a second part > 12 proves month-first. Both is a conflict;
-    neither is ambiguous. Returns None if the column has no slash dates.
+    neither is ambiguous. Returns None if the column has no year-last dates.
     """
     if requested is not DateOrder.auto:
         return requested
-    slash: list[str] = []
+    year_last: list[str] = []
     day_first: list[str] = []
     month_first: list[str] = []
     for value in values:
         s = clean_text(value)
-        if not (m := _SLASH.fullmatch(s)):
+        if not (m := _YEAR_LAST.fullmatch(s)):
             continue
-        slash.append(s)
+        year_last.append(s)
         if int(m[1]) > 12:
             day_first.append(s)
-        if int(m[2]) > 12:
+        if int(m[3]) > 12:
             month_first.append(s)
 
     if day_first and month_first:
@@ -362,10 +362,10 @@ def decide_date_order(
         return DateOrder.dmy
     if month_first:
         return DateOrder.mdy
-    if slash:
+    if year_last:
         raise AmbiguousDateOrderError(
-            f"Column {column!r}: can't tell day from month, every slash date has both "
-            f"parts <= 12 (e.g. {_examples(slash)}). Rerun with --date-order mdy "
+            f"Column {column!r}: can't tell day from month, every date has both "
+            f"parts <= 12 (e.g. {_examples(year_last)}). Rerun with --date-order mdy "
             "(01/02/2024 = Jan 2) or --date-order dmy (01/02/2024 = 1 Feb)."
         )
     return None

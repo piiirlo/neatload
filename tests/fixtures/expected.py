@@ -48,6 +48,8 @@ EXPECTED: dict[str, dict[str, str]] = {
     "dates_mixed_iso_us.csv": {"id": "integer", "order_date": "date"},
     # %d/%m/%Y; some first parts > 12, so day-first.
     "dates_dd_mm.csv": {"id": "integer", "order_date": "date"},
+    # %m-%d-%Y with dashes (US vendors); some second parts > 12, so month-first.
+    "dates_dash_us.csv": {"id": "integer", "order_date": "date"},
     # Every part <= 12. Auto mode must exit 2 (see EXPECTED_EXIT_CODES);
     # with --date-order mdy or dmy it is a date.
     "dates_ambiguous.csv": {"id": "integer", "order_date": "date"},
@@ -146,6 +148,7 @@ EXPECTED_WARNINGS: dict[str, dict[str, tuple[str, float, tuple[str, ...]]]] = {
 EXPECTED_ROW_COUNTS: dict[str, int] = {
     "dates_mixed_iso_us.csv": 8,
     "dates_dd_mm.csv": 8,
+    "dates_dash_us.csv": 8,
     "dates_ambiguous.csv": 6,
     "prices_us.csv": 11,
     "prices_european.csv": 7,

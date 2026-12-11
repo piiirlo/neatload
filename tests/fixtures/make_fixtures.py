@@ -97,6 +97,20 @@ def dates_dd_mm(out_dir: Path) -> None:
     _write(out_dir, "dates_dd_mm.csv", ["id", "order_date"], _numbered(values))
 
 
+def dates_dash_us(out_dir: Path) -> None:
+    values = [
+        "12-11-2026",
+        "01-13-2026",  # second part > 12: month-first
+        "3-5-2026",  # unpadded
+        "11-30-2026",
+        "07-04-2026",
+        "02-28-2026",
+        "10-01-2026",
+        "06-15-2026",
+    ]
+    _write(out_dir, "dates_dash_us.csv", ["id", "order_date"], _numbered(values))
+
+
 def dates_ambiguous(out_dir: Path) -> None:
     values = [
         "01/02/2024",
@@ -288,6 +302,7 @@ def company_x_orders(out_dir: Path) -> None:
 GENERATORS = [
     dates_mixed_iso_us,
     dates_dd_mm,
+    dates_dash_us,
     dates_ambiguous,
     prices_us,
     prices_european,
