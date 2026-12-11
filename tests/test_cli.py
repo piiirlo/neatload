@@ -3,6 +3,8 @@
 import csv
 import json
 import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import polars as pl
@@ -299,3 +301,24 @@ def test_debug_env_shows_the_exception(
     monkeypatch.setattr(neatload.pipeline, "render_sql", _boom)
     result = _cli(src, env={"NEATLOAD_DEBUG": "1"})
     assert isinstance(result.exception, RuntimeError)
+
+
+def test_real_stdout_is_byte_identical_to_the_sql_file(tmp_path: Path) -> None:
+    """A real process, not CliRunner: on Windows a text-mode stdout would turn
+    \\n into \\r\\n, so `neatload x.csv > x.sql` must write raw bytes."""
+    src = _copy("crlf.csv", tmp_path)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "from neatload.cli import main; main()",
+            str(src),
+            "--quiet",
+        ],
+        capture_output=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stderr == b""
+    assert proc.stdout == (tmp_path / "crlf.sql").read_bytes()
+    assert b"\r\n" not in proc.stdout

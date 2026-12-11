@@ -24,6 +24,18 @@ def _stderr(text: str) -> None:
     sys.stderr.flush()
 
 
+def _stdout_sql(sql: str) -> None:
+    """Write raw bytes: a text-mode stdout on Windows would turn \n into \r\n, and
+    `neatload x.csv > x.sql` should give exactly the .sql file neatload writes."""
+    sys.stdout.flush()
+    buffer = getattr(sys.stdout, "buffer", None)
+    if buffer is None:  # e.g. an io.StringIO replacement
+        sys.stdout.write(sql)
+    else:
+        buffer.write(sql.encode("utf-8"))
+        buffer.flush()
+
+
 def _fail(message: str, code: int) -> NoReturn:
     _stderr(f"neatload: error: {message}\n")
     raise typer.Exit(code)
@@ -112,8 +124,7 @@ def run(
             EXIT_INTERNAL_ERROR,
         )
 
-    sys.stdout.write(result.sql)
-    sys.stdout.flush()
+    _stdout_sql(result.sql)
     if not quiet:
         _stderr(render(result.report))
     raise typer.Exit(result.exit_code)
