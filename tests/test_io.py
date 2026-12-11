@@ -331,3 +331,18 @@ def test_open_file_on_windows_warns_then_is_removed_at_exit(
         handle.close()
     neatload_io.remove_leftovers()  # what atexit runs
     assert not result.work_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "data",
+    [b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR", "id,name\n1,a\n".encode("utf-16")],
+)
+def test_binary_or_utf16_file_exits_3(tmp_path: Path, data: bytes) -> None:
+    with pytest.raises(UnreadableInputError, match="binary") as exc:
+        prepass(_write(tmp_path, data))
+    assert exc.value.exit_code == 3
+
+
+def test_malformed_count_is_separate() -> None:
+    with prepass(DATA_DIR / "ragged_rows.csv") as result:
+        assert (result.ragged_count, result.malformed_count) == (2, 0)

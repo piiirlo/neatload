@@ -25,8 +25,9 @@ Don't add other dependencies without asking.
 ## Layout
 ```
 src/neatload/
-  __init__.py      # public API: profile(), clean(), to_parquet()
+  __init__.py      # public API: to_parquet(), NeatloadConfig, RunReport (profile() comes in v0.4)
   cli.py           # Typer app, exit codes, argument parsing only
+  pipeline.py      # to_parquet(config): one run start to finish (what the CLI calls)
   models.py        # Pydantic: ColumnSpec, TableSchema, NeatloadConfig, RunReport
   errors.py        # exceptions carrying their CLI exit code (AmbiguityError = 2, unreadable = 3)
   io.py            # streaming pre-pass: encoding, record counting, ragged rows, sample
@@ -34,19 +35,20 @@ src/neatload/
   rules.py         # null tokens, regexes, date format candidates, money parsing
   clean.py         # builds Polars expressions from a TableSchema
   validate.py      # full-file cast check, splits good rows from rejects
-  write.py         # Parquet writer (zstd, stats) and rejects writer
+  write.py         # atomic outputs, overwrite check, Parquet sink (validate.py runs the sinks)
   ddl/
-    base.py        # Dialect interface: type mapping + identifier quoting
+    base.py        # Dialect interface: type mapping + identifier quoting, .sql layout
     postgres.py
   report.py        # human-readable summary printed at the end
 tests/
   fixtures/make_fixtures.py   # generates the nasty test files (committed output too)
   fixtures/data/              # generated files
+  golden/                     # expected outputs, e.g. the Company X .sql
   test_*.py
 ```
 
 ## Pipeline
-1. **Read (pre-pass, `io.py`)**: one streaming pass, line by line, never the whole file in memory. Detect encoding (UTF-8, UTF-8 with BOM, fall back to cp1252: a non-UTF-8 byte restarts the pass as cp1252). Python's `csv` module (strict mode) is the only parser that decides what a record is, so quoted delimiters, quoted newlines and escaped quotes count correctly, and bad quoting goes to rejects as `malformed quoting: ...` instead of being guessed. Blank lines are skipped and counted, not records. The pass draws a fixed-seed reservoir sample of `--sample-rows` records from the **whole** file (reproducible runs, catches format changes near the end), and writes the good records to a normalized UTF-8 temp copy with clean column names plus `__record` and `__line` columns. Polars reads that copy lazily with every column as String. Why a copy instead of scanning the original: Polars and the `csv` module disagree on some inputs (`\r`-only line endings, a quote right after a closing quote, short rows padded with nulls, blank lines read as all-null rows), and any disagreement would shift record numbers silently. The cost is a temp file the size of the input. Always use the pre-pass result as a context manager: the temp copy is deleted on exit, including when the run fails. On Windows a file that's still open can't be deleted, so deletion retries, then emits a `ResourceWarning` naming the folder and tries once more at exit; never `ignore_errors=True` silently. Our sniffer decides types, not Polars.
+1. **Read (pre-pass, `io.py`)**: one streaming pass, line by line, never the whole file in memory. A file with NUL bytes in its first 64 KB is binary (or UTF-16): exit 3. Detect encoding (UTF-8, UTF-8 with BOM, fall back to cp1252: a non-UTF-8 byte restarts the pass as cp1252). Python's `csv` module (strict mode) is the only parser that decides what a record is, so quoted delimiters, quoted newlines and escaped quotes count correctly, and bad quoting goes to rejects as `malformed quoting: ...` instead of being guessed. Blank lines are skipped and counted, not records. The pass draws a fixed-seed reservoir sample of `--sample-rows` records from the **whole** file (reproducible runs, catches format changes near the end), and writes the good records to a normalized UTF-8 temp copy with clean column names plus `__record` and `__line` columns. Polars reads that copy lazily with every column as String. Why a copy instead of scanning the original: Polars and the `csv` module disagree on some inputs (`\r`-only line endings, a quote right after a closing quote, short rows padded with nulls, blank lines read as all-null rows), and any disagreement would shift record numbers silently. The cost is a temp file the size of the input. Always use the pre-pass result as a context manager: the temp copy is deleted on exit, including when the run fails. On Windows a file that's still open can't be deleted, so deletion retries, then emits a `ResourceWarning` naming the folder and tries once more at exit; never `ignore_errors=True` silently. Our sniffer decides types, not Polars.
    **Row identity in rejects**: every reject carries its **record number** (1-based, header and blank lines excluded) and the **line number** where the record starts (1-based, header is line 1). They differ once a quoted field spans lines, so the report and rejects file always show both.
    **Ragged rows**: a row with fewer or more fields than the header goes to rejects with reason `expected N fields, got M`. Never pad a short row with nulls or truncate a long one. Field counting must respect CSV quoting (a quoted field can contain the delimiter or a newline). How it's done is decided in `io.py`, and it must stay memory-safe on big files (streaming, never the whole file in RAM).
 2. **Normalize headers**: strip, lowercase, snake_case, replace junk characters, dedupe (`price`, `price_2`). Keep a mapping original -> clean for the report.
@@ -57,9 +59,14 @@ tests/
    - `_record_number`, `_line_number`: as above.
    - `_reasons`: every failure in the row, joined with ` | `, each like `price: 'twelve dollars' is not a valid decimal` (the value shown is the cleaned text, in single quotes so the file stays readable in a terminal; it's not escaped, so a value containing `'` shows as-is). Ragged rows say `expected N fields, got M`; bad quoting says `malformed quoting: ...`.
    - `_raw`: the original record as CSV, so it can be fixed and reloaded. For cast failures it's the original field values re-serialized (quoted only where needed); for ragged and malformed records it's the exact original text.
-5. **Write**: Parquet with zstd compression and column statistics. Rejects go to `<output_stem>_rejects.csv`. Use `sink_parquet` so an 800 MB file never has to fit in RAM.
-6. **DDL**: print the `CREATE TABLE` to stdout and write it to `<output_stem>.sql`.
-7. **Report**: rows read, rows written, rows rejected, per-column type and what cleaning happened.
+   `--strict-types` with any near-miss warning stops right after sniffing (exit 2) and writes nothing.
+5. **Write (`write.py`)**: Parquet with zstd compression, column statistics on, 122,880 rows per row group, through a lazy `sink_parquet` so an 800 MB file never has to fit in RAM. Outputs: `<output>.parquet` (default: INPUT's stem + `.parquet` next to the input), `<output_stem>_rejects.csv` (or `--rejects`), `<output_stem>.sql`, and `--report-json PATH` if given.
+   - **Atomic**: every output is written to a hidden temp name in the same folder and renamed into place only after the whole run succeeds. A crash never leaves a partial file under a final name, and temp files are deleted.
+   - **Overwrite**: if any output already exists, refuse with exit 2 before doing any work, unless `--overwrite`.
+   - **Zero rejects**: no rejects file is created; a stale one from an earlier run is deleted (only possible with `--overwrite`).
+   - An output path equal to the input, or two outputs on the same path, is a config error (exit 2).
+6. **DDL (`ddl/`)**: write `<output_stem>.sql` and print the same text to stdout. Layout: header comment (neatload version, source file name, generation time in UTC, row count), the `CREATE TABLE`, then load-hint comments. Comments are plain ASCII (non-ASCII is backslash-escaped).
+7. **Report (`report.py`)**: to stderr, plain ASCII only (Windows consoles; data values are backslash-escaped): input, encoding, rows read/written/rejected (with %), cast failures vs ragged rows vs bad quoting, blank lines skipped, output paths, table name, time taken; header renames; per column: type (and semantic type), null count, cleanups applied; near-miss warnings. `--quiet` silences it (not errors). `--report-json PATH` writes the same `RunReport` as JSON (`schema` key for the schema).
 
 ## Cleaning rules (rules.py)
 - **Null tokens** (case-insensitive, after strip): `""`, `na`, `n/a`, `null`, `none`, `nan`, `-`, `--`, `#n/a`. Configurable.
@@ -78,7 +85,9 @@ tests/
 ## DDL
 - Dialect interface in `ddl/base.py`: `map_type(ColumnSpec) -> str`, `quote_ident(name) -> str`, `create_table(TableSchema, table_name) -> str`.
 - Postgres mapping: Int64 -> BIGINT, Decimal(p,s) -> NUMERIC(p,s), Date -> DATE, naive timestamp -> TIMESTAMP, UTC timestamp -> TIMESTAMPTZ, Boolean -> BOOLEAN, String -> TEXT.
-- A column with no nulls in the full file gets `NOT NULL`.
+- `NOT NULL` when the column has zero nulls across all loaded (good) rows and there was at least one row.
+- Identifiers are quoted only when needed: names that aren't plain lowercase snake_case (`[a-z_][a-z0-9_]*`), and Postgres reserved and type/function-name keywords (the `RESERVED_KEYWORD` and `TYPE_FUNC_NAME_KEYWORD` lists from Postgres 17 `kwlist.h`, e.g. `order`, `user`, `group`, `left`). Other keywords such as `between` or `time` are valid column names and stay bare.
+- Load hints are honest: Postgres can't read Parquet natively. Show the pg_parquet form `COPY tbl FROM '/path/on/db/server/x.parquet' WITH (format 'parquet')`, say it needs the pg_parquet extension, that the path is on the database server, and point to its README for setup and privileges. Don't claim specifics we haven't verified.
 - Table name defaults to the cleaned output file stem; `--table-name` overrides.
 - v0.1 is Postgres only. Snowflake and BigQuery come later through the same interface.
 
@@ -88,8 +97,12 @@ neatload INPUT [--output PATH] [--sql-dialect postgres] [--table-name NAME]
                [--date-order auto|mdy|dmy|ymd] [--decimal-sep auto|.|,]
                [--sample-rows 10000] [--min-match 0.98]
                [--max-reject-rate 0.01] [--rejects PATH] [--strict-types] [--quiet]
+               [--overwrite] [--report-json PATH]
 ```
-Exit codes: `0` success. `1` the reject rate went over `--max-reject-rate` (files are still written so people can inspect them). `2` config error or ambiguity that needs a human decision (dates, decimal separator), or a near-miss warning under `--strict-types`. `3` unreadable input.
+- **stdout carries only SQL** (the `.sql` file's text), so `neatload x.csv > x.sql` works. Everything else goes to stderr.
+- Errors print one line, `neatload: error: <message>`, to stderr. No traceback unless `NEATLOAD_DEBUG=1` (then the exception propagates).
+- `cli.py` stays thin: parse args, build `NeatloadConfig` (pydantic errors become exit 2 naming the flag), call `pipeline.to_parquet`, map errors to exit codes.
+Exit codes: `0` success. `1` the reject rate went over `--max-reject-rate` (files are still written so people can inspect them). `2` config error or ambiguity that needs a human decision (dates, decimal separator), or a near-miss warning under `--strict-types`. `3` unreadable input (missing, binary, undecodable). `4` unexpected internal error (a bug; rerun with `NEATLOAD_DEBUG=1`).
 
 ## Coding rules
 - Tests come first. For any new rule, add a failing test against a fixture, then make it pass.

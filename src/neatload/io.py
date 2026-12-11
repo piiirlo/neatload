@@ -82,7 +82,8 @@ class PrepassResult:
     columns: list[str]  # clean names, as used in read_path
     total_records: int  # every record, header and blank lines excluded
     good_records: int
-    ragged_count: int
+    ragged_count: int  # field-count mismatches and malformed quoting together
+    malformed_count: int  # the malformed-quoting part of ragged_count
     ragged: list[RaggedRecord]  # the first max_ragged_kept, for the report
     ragged_path: Path  # every ragged record, as CSV (RAGGED_HEADER)
     blank_lines: int
@@ -207,9 +208,19 @@ def _strip_line_ending(raw: str) -> str:
     return raw[:-1] if raw.endswith(("\n", "\r")) else raw
 
 
+BINARY_SNIFF_BYTES = 64 * 1024
+
+
 def _detect_encoding(path: Path) -> str:
+    """UTF-8 with or without BOM; refuse files that look binary (NUL bytes)."""
     with path.open("rb") as f:
-        return "utf-8-sig" if f.read(3) == codecs.BOM_UTF8 else "utf-8"
+        head = f.read(BINARY_SNIFF_BYTES)
+    if b"\x00" in head:
+        raise UnreadableInputError(
+            f"{path.name} looks like a binary file, not a CSV (it contains NUL bytes). "
+            "If it's a UTF-16 export, re-export it as UTF-8."
+        )
+    return "utf-8-sig" if head.startswith(codecs.BOM_UTF8) else "utf-8"
 
 
 @dataclass(frozen=True)
@@ -301,7 +312,7 @@ def _split_records(
     ragged_writer.writerow(RAGGED_HEADER)
 
     header: list[str] | None = None
-    expected = blank_lines = total = good = ragged_count = last_line = 0
+    expected = blank_lines = total = good = ragged_count = malformed = last_line = 0
     ragged: list[RaggedRecord] = []
     reservoir = _Reservoir(opts.sample_rows, opts.seed)
 
@@ -336,6 +347,7 @@ def _split_records(
             continue
 
         if fields is None:
+            malformed += 1
             actual, reason = None, f"malformed quoting: {error}"
         else:
             actual, reason = (
@@ -367,6 +379,7 @@ def _split_records(
         "total_records": total,
         "good_records": good,
         "ragged_count": ragged_count,
+        "malformed_count": malformed,
         "ragged": ragged,
         "blank_lines": blank_lines,
         "sample": reservoir.in_order(),

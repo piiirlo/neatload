@@ -5,6 +5,7 @@ These describe a run; they never validate data rows (that is Polars' job).
 
 from __future__ import annotations
 
+from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal, Self
@@ -128,6 +129,8 @@ class NeatloadConfig(_Model):
     rejects: Path | None = None
     strict_types: bool = False
     quiet: bool = False
+    overwrite: bool = False
+    report_json: Path | None = None
     null_tokens: frozenset[str] = DEFAULT_NULL_TOKENS
 
     @field_validator("null_tokens", mode="before")
@@ -149,6 +152,12 @@ class NeatloadConfig(_Model):
     @property
     def ddl_path(self) -> Path:
         return self.output_path.with_suffix(".sql")
+
+    @property
+    def output_paths(self) -> list[Path]:
+        """Every file a run may write."""
+        paths = [self.output_path, self.rejects_path, self.ddl_path]
+        return paths + ([self.report_json] if self.report_json else [])
 
     @property
     def resolved_table_name(self) -> str:
@@ -187,6 +196,18 @@ class RunReport(_Model):
     # column name -> human-readable notes on what cleaning was applied
     cleaning: dict[str, list[str]] = Field(default_factory=dict)
     warnings: list[NearMissWarning] = Field(default_factory=list)
+    # where rows_rejected came from (the rest are cast failures)
+    ragged_rows: int = Field(default=0, ge=0)  # wrong field count
+    malformed_rows: int = Field(default=0, ge=0)  # bad quoting
+    blank_lines: int = Field(default=0, ge=0)
+    encoding: str = "utf-8"
+    null_counts: dict[str, int] = Field(default_factory=dict)  # good rows, per column
+    rejects_path: Path | None = None  # None when nothing was rejected
+    ddl_path: Path | None = None
+    table_name: str | None = None
+    neatload_version: str | None = None
+    generated_at: datetime | None = None
+    duration_seconds: float = Field(default=0.0, ge=0.0)
 
     model_config = ConfigDict(
         extra="forbid", frozen=True, validate_by_name=True, validate_by_alias=True
@@ -200,6 +221,10 @@ class RunReport(_Model):
                 f"!= rows_read ({self.rows_read})"
             )
         return self
+
+    @property
+    def cast_failures(self) -> int:
+        return self.rows_rejected - self.ragged_rows - self.malformed_rows
 
     @property
     def reject_rate(self) -> float:

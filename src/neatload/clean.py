@@ -314,3 +314,37 @@ def clean(
     """Every schema column replaced by its typed value; other columns kept."""
     tokens = list(null_tokens)
     return lf.with_columns(typed_expr(c, text_expr(c, tokens)) for c in schema.columns)
+
+
+def describe_cleaning(spec: ColumnSpec) -> list[str]:
+    """Plain-ASCII notes on what clean() does to this column, for the report."""
+    notes = ["trimmed", "null tokens -> NULL"]
+    other = "." if spec.decimal_sep == "," else ","
+    match spec.type:
+        case ColumnType.string if spec.semantic_type == "email":
+            notes.append("lowercased (email)")
+        case ColumnType.boolean:
+            notes.append("yes/no, y/n, true/false, t/f, 1/0 -> boolean")
+        case ColumnType.integer:
+            notes.append(f"thousands separator '{other}' removed")
+        case ColumnType.decimal:
+            notes.append(
+                f"currency and thousands '{other}' removed, (x) -> -x, "
+                f"decimal '{spec.decimal_sep}', NUMERIC({spec.precision},{spec.scale}) "
+                "from full file"
+            )
+        case ColumnType.date:
+            order = {DateOrder.mdy: "month-first", DateOrder.dmy: "day-first"}.get(
+                spec.date_order or DateOrder.auto
+            )
+            notes.append(
+                "date formats coalesced"
+                + (f", d/m/y parts read {order}" if order else "")
+            )
+        case ColumnType.timestamp:
+            notes.append(
+                "converted to UTC"
+                if spec.timezone_aware
+                else "kept naive (no timezone)"
+            )
+    return notes

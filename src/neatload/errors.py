@@ -17,3 +17,9 @@ class UnreadableInputError(NeatloadError):
     """The input file can't be read or decoded. Exit 3."""
 
     exit_code = 3
+
+
+class ConfigError(NeatloadError):
+    """Bad options or a conflict that needs a human (e.g. outputs exist). Exit 2."""
+
+    exit_code = 2
