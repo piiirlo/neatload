@@ -1,0 +1,28 @@
+[project]
+name = "neatload"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "mohamed_taouil", email = "mohamedtaouil666@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "polars>=2.2.0",
+    "pyarrow>=26.0.1",
+    "pydantic>=2.14.4",
+    "typer>=0.29.3",
+]
+
+[project.scripts]
+neatload = "neatload:main"
+
+[build-system]
+requires = ["uv_build>=0.13.14,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+]

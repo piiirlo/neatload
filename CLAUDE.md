@@ -1,0 +1,100 @@
+# neatload: project guide for Claude Code
+
+## What we're building
+`neatload` is an open-source Python CLI and library that takes messy vendor CSV (later JSON) files, sniffs the real column types, cleans the values, and writes compressed Parquet plus a `CREATE TABLE` DDL statement.
+
+```
+neatload orders_raw.csv --output clean_orders.parquet --sql-dialect postgres
+```
+
+The motivating story (use it in the README): "Company X" gets daily drops from Shopify, a warehouse and a delivery partner. Dates flip from ISO to `MM/DD/YYYY`, prices arrive as `"$45.00"`, emails come padded with spaces, and files grow to 800 MB. neatload sits between the raw drop and the warehouse.
+
+## Core principle: never silently corrupt data
+Crashing with a clear message beats loading wrong data. Every value either gets cleaned to the inferred type, becomes NULL because it was a known null token, or goes to the rejects file with a reason. Nothing is ever dropped or coerced without a trace.
+
+## Stack
+- Python 3.11+, managed with `uv` (src layout, `uv init --package`)
+- Polars for all data processing (lazy `scan_csv`, `sink_parquet` for large files)
+- PyArrow (via Polars) for Parquet
+- Pydantic v2 for config and the schema contract only. Never validate row by row with Pydantic, it's far too slow.
+- Typer for the CLI
+- pytest + ruff for dev; GitHub Actions CI on ubuntu-latest and windows-latest
+
+Don't add other dependencies without asking.
+
+## Layout
+```
+src/neatload/
+  __init__.py      # public API: profile(), clean(), to_parquet()
+  cli.py           # Typer app, exit codes, argument parsing only
+  models.py        # Pydantic: ColumnSpec, TableSchema, NeatloadConfig, RunReport
+  io.py            # encoding/BOM detection, transcoding, reading as all-strings
+  sniff.py         # type inference from a sample, returns TableSchema
+  rules.py         # null tokens, regexes, date format candidates, money parsing
+  clean.py         # builds Polars expressions from a TableSchema
+  validate.py      # full-file cast check, splits good rows from rejects
+  write.py         # Parquet writer (zstd, stats) and rejects writer
+  ddl/
+    base.py        # Dialect interface: type mapping + identifier quoting
+    postgres.py
+  report.py        # human-readable summary printed at the end
+tests/
+  fixtures/make_fixtures.py   # generates the nasty test files (committed output too)
+  fixtures/data/              # generated files
+  test_*.py
+```
+
+## Pipeline
+1. **Read**: detect encoding (UTF-8, UTF-8 with BOM, fall back to cp1252). Polars `scan_csv` only accepts utf8, so non-UTF-8 files get transcoded to a temp UTF-8 file in a streaming way first. Read every column as String (`infer_schema=False`). Our sniffer decides types, not Polars.
+2. **Normalize headers**: strip, lowercase, snake_case, replace junk characters, dedupe (`price`, `price_2`). Keep a mapping original -> clean for the report.
+3. **Sniff** (on a sample, default 10,000 rows, `--sample-rows`): for each column, strip whitespace, treat null tokens as NULL, then try types in this order and pick the first one that fits: boolean -> integer -> decimal -> date -> timestamp -> string. A type "fits" if at least 98% of non-null sample values parse (`--min-match`, configurable). Below that, the column is string.
+4. **Clean + validate** (whole file, lazily): cast with `strict=False`. A value that was non-null before the cast and null after it is a failed value, so its row goes to rejects. Good rows go to Parquet.
+5. **Write**: Parquet with zstd compression and column statistics. Rejects go to `<output_stem>_rejects.csv`. Use `sink_parquet` so an 800 MB file never has to fit in RAM.
+6. **DDL**: print the `CREATE TABLE` to stdout and write it to `<output_stem>.sql`.
+7. **Report**: rows read, rows written, rows rejected, per-column type and what cleaning happened.
+
+## Cleaning rules (rules.py)
+- **Null tokens** (case-insensitive, after strip): `""`, `na`, `n/a`, `null`, `none`, `nan`, `-`, `--`, `#n/a`. Configurable.
+- **Whitespace**: strip every string value. Also replace non-breaking spaces (U+00A0) with normal spaces first.
+- **Emails**: a string column where ≥98% of values match a simple email regex is tagged `semantic_type="email"` and lowercased. Lowercasing only happens for detected email columns.
+- **Booleans**: true/false, yes/no, y/n, t/f, 1/0. Only 1/0 if the column has nothing else, and prefer integer when in doubt.
+- **Integers**: optional sign, optional thousands separators. Leading zeros (zip codes, IDs like `00123`) mean it stays a STRING. Never strip leading zeros.
+- **Decimals / money**: strip currency symbols (`$ € £ ¥` and codes like `USD`), thousands separators, parentheses meaning negative `(45.00)`. Store as Polars `Decimal`, never float. Precision and scale come from the data: scale = max digits after the separator seen, precision = max total digits + 4 headroom, capped at 38.
+- **Decimal separator**: `--decimal-sep auto|.|,`. In auto mode, `1.234,50` style is detected per column. If a column is truly ambiguous (only values like `1,234`), stop and ask for the flag. Don't guess.
+- **Dates**: candidate formats include ISO `%Y-%m-%d`, `%m/%d/%Y`, `%d/%m/%Y`, `%Y/%m/%d`, `%d-%m-%Y`, `%d.%m.%Y`, `%b %d %Y`, `%d %b %Y`. A column can mix formats (ISO and slash dates in the same column is the classic Monday problem), so we try formats in order and coalesce.
+- **Day/month order is decided per column, not per value.** If any slash value has a first part > 12, the column is day-first. If any has a second part > 12, it's month-first. If both happen, that's an error. If neither happens (everything ≤ 12), the column is **ambiguous**: exit with code 2 and a message telling the user to pass `--date-order mdy` or `--date-order dmy`. Never guess.
+- **Timestamps**: ISO 8601 with or without `T`, optional timezone. Timezone-aware values are converted to UTC. Naive ones stay naive. Record which it was in ColumnSpec.
+- Output dates are always real Date types, which show up as `YYYY-MM-DD`.
+
+## DDL
+- Dialect interface in `ddl/base.py`: `map_type(ColumnSpec) -> str`, `quote_ident(name) -> str`, `create_table(TableSchema, table_name) -> str`.
+- Postgres mapping: Int64 -> BIGINT, Decimal(p,s) -> NUMERIC(p,s), Date -> DATE, naive timestamp -> TIMESTAMP, UTC timestamp -> TIMESTAMPTZ, Boolean -> BOOLEAN, String -> TEXT.
+- A column with no nulls in the full file gets `NOT NULL`.
+- Table name defaults to the cleaned output file stem; `--table-name` overrides.
+- v0.1 is Postgres only. Snowflake and BigQuery come later through the same interface.
+
+## CLI
+```
+neatload INPUT [--output PATH] [--sql-dialect postgres] [--table-name NAME]
+               [--date-order auto|mdy|dmy|ymd] [--decimal-sep auto|.|,]
+               [--sample-rows 10000] [--min-match 0.98]
+               [--max-reject-rate 0.01] [--rejects PATH] [--quiet]
+```
+Exit codes: `0` success. `1` the reject rate went over `--max-reject-rate` (files are still written so people can inspect them). `2` config error or ambiguity that needs a human decision (dates, decimal separator). `3` unreadable input.
+
+## Coding rules
+- Tests come first. For any new rule, add a failing test against a fixture, then make it pass.
+- Before saying a task is done, run `uv run pytest` and `uv run ruff check .` and `uv run ruff format --check .` and make sure they all pass.
+- Use `pathlib` everywhere. The main dev machine is Windows, so never hardcode `/` paths, and open text files with explicit `encoding=` and `newline=""`.
+- Keep Polars lazy end to end where possible. Don't call `.collect()` on the full dataset except in tests.
+- Type hints everywhere. Small, pure functions in `rules.py` and `sniff.py` so they're easy to unit test.
+- Error messages are written for a tired data engineer at 6 AM: say which column, show an example bad value, say what to do.
+
+## Shell
+The developer uses PowerShell on Windows. When suggesting commands, use PowerShell syntax (`$env:VAR = "x"`, backtick line continuation, `;` to chain commands in Windows PowerShell 5.1).
+
+## Roadmap (don't build ahead of the current milestone)
+- **v0.1**: CSV -> Parquet + Postgres DDL, rejects file, report, CI.
+- **v0.2**: Schema contracts and drift detection. Save `schema.json` from a run, then use `--contract schema.json` to compare later files and report changed or new columns before loading.
+- **v0.3**: JSON / NDJSON input (flatten nested objects one level), Snowflake + BigQuery dialects, `--partition-by` (hive-style folders).
+- **v0.4**: `neatload profile` subcommand (profile only, no output), publish to PyPI.
