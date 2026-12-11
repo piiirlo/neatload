@@ -53,6 +53,8 @@ def render(report: RunReport) -> str:
         ["sql", str(report.ddl_path) if report.ddl_path else "-"],
         ["table", report.table_name or "-"],
         ["time", f"{report.duration_seconds:.2f} s"],
+        *([["  " + k, f"{v:.2f} s"] for k, v in report.stage_seconds.items()]),
+        ["temp disk", f"{report.temp_bytes / 1e6:,.1f} MB (deleted)"],
     ]
     lines = ["neatload report", *_table(summary)]
 

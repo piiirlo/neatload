@@ -208,6 +208,8 @@ class RunReport(_Model):
     neatload_version: str | None = None
     generated_at: datetime | None = None
     duration_seconds: float = Field(default=0.0, ge=0.0)
+    stage_seconds: dict[str, float] = Field(default_factory=dict)  # wall time per stage
+    temp_bytes: int = Field(default=0, ge=0)  # the pre-pass temp copy on disk
 
     model_config = ConfigDict(
         extra="forbid", frozen=True, validate_by_name=True, validate_by_alias=True

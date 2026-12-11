@@ -77,17 +77,29 @@ def to_parquet(config: NeatloadConfig) -> RunResult:
     dialect = get_dialect(config.sql_dialect)
     _check_paths(config)
 
+    stages: dict[str, float] = {}
+    mark = time.perf_counter()
+
+    def lap(stage: str) -> None:
+        nonlocal mark
+        now = time.perf_counter()
+        stages[stage] = now - mark
+        mark = now
+
     with (
         prepass(config.input_path, sample_rows=config.sample_rows) as prep,
         AtomicOutputs() as out,
     ):
+        lap("pre-pass")
         sniffed = sniff(prep.header, prep.sample, config)
+        lap("sniff")
         if config.strict_types and sniffed.warnings:
             raise NearMissError(
                 "--strict-types: stopping before writing anything.\n"
                 + "\n".join(f"  - {w.message}" for w in sniffed.warnings)
             )
         schema = resolve_decimal_types(prep.scan(), sniffed.schema, config.null_tokens)
+        lap("decimal pass")
 
         parquet_tmp = out.temp_for(config.output_path)
         rejects_tmp = out.temp_for(config.rejects_path)
@@ -96,6 +108,7 @@ def to_parquet(config: NeatloadConfig) -> RunResult:
             rejects_path=rejects_tmp,
             good_sink=parquet_sink(parquet_tmp),
         )
+        lap("validate+write")
         rows_rejected = prep.total_records - run.rows_good
         if rows_rejected == 0:
             out.discard(config.rejects_path)
@@ -132,6 +145,8 @@ def to_parquet(config: NeatloadConfig) -> RunResult:
             neatload_version=ctx.neatload_version,
             generated_at=generated_at,
             duration_seconds=time.perf_counter() - started,
+            stage_seconds=stages,
+            temp_bytes=prep.read_path.stat().st_size + prep.ragged_path.stat().st_size,
         )
         if config.report_json:
             out.write_text(

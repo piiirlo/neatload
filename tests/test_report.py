@@ -1,5 +1,6 @@
 """Tests for neatload.report: the plain-ASCII stderr summary."""
 
+import re
 from pathlib import Path
 
 from neatload.models import (
@@ -103,3 +104,12 @@ def test_report_cleanups_with_counts() -> None:
     assert owner.endswith("whitespace trimmed: 12, nulls from tokens: 3")
     id_line = next(line for line in lines if line.strip().startswith("id "))
     assert id_line.split()[-1] == "-"  # nothing changed
+
+
+def test_report_stage_times_and_temp_disk() -> None:
+    text = render(
+        _report(stage_seconds={"pre-pass": 2.5, "sniff": 0.25}, temp_bytes=12_345_678)
+    )
+    assert re.search(r"\n    pre-pass +2\.50 s\n", text)
+    assert re.search(r"\n    sniff +0\.25 s\n", text)
+    assert re.search(r"temp disk +12\.3 MB \(deleted\)", text)

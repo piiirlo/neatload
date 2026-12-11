@@ -12,3 +12,9 @@ wheels/
 # Tool caches
 .ruff_cache/
 .pytest_cache/
+
+# Benchmark data (scripts/make_big_file.py)
+big_orders*.csv
+big_orders*.parquet
+big_orders*.sql
+big_orders*_rejects.csv
