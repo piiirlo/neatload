@@ -1,10 +1,12 @@
 """Tests for neatload.io: the streaming pre-pass."""
 
+import sys
 from pathlib import Path
 
 import polars as pl
 import pytest
 
+import neatload.io as neatload_io
 from neatload.errors import UnreadableInputError
 from neatload.io import LINE_COL, RECORD_COL, prepass
 from tests.fixtures.expected import (
@@ -276,3 +278,56 @@ def test_blank_lines_before_header_are_skipped(tmp_path: Path) -> None:
         assert result.header == ["id", "name"]
         assert result.blank_lines == 2
         assert result.scan().collect()[LINE_COL].to_list() == [4]
+
+
+def test_temp_files_removed_when_run_fails_after_reading() -> None:
+    with (
+        pytest.raises(RuntimeError),
+        prepass(DATA_DIR / "company_x_orders.csv") as result,
+    ):
+        work_dir = result.work_dir
+        result.scan().collect()  # Polars has read the copy
+        raise RuntimeError("something later in the run failed")
+    assert not work_dir.exists()
+
+
+def test_temp_files_removed_when_neatload_error_mid_run(tmp_path: Path) -> None:
+    from neatload.clean import DecimalTooWideError, resolve_decimal_types
+    from neatload.models import NeatloadConfig
+    from neatload.rules import NULL_TOKENS
+    from neatload.sniff import sniff
+
+    path = _write(tmp_path, b"id,price\n1,1.5\n2," + b"9" * 40 + b"\n")
+    with pytest.raises(DecimalTooWideError), prepass(path) as result:
+        work_dir = result.work_dir
+        schema = sniff(
+            result.header, result.sample, NeatloadConfig(input_path=path)
+        ).schema
+        resolve_decimal_types(result.scan(), schema, NULL_TOKENS)
+    assert not work_dir.exists()
+
+
+def test_close_is_idempotent() -> None:
+    result = prepass(DATA_DIR / "crlf.csv")
+    result.close()
+    result.close()
+    assert not result.work_dir.exists()
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32", reason="only Windows refuses to delete open files"
+)
+def test_open_file_on_windows_warns_then_is_removed_at_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(neatload_io, "REMOVE_DELAY_SECONDS", 0.01)
+    result = prepass(DATA_DIR / "crlf.csv")
+    handle = result.read_path.open("rb")  # e.g. an editor or antivirus holding it
+    try:
+        with pytest.warns(ResourceWarning, match="still open"):
+            result.close()
+        assert result.work_dir.exists()
+    finally:
+        handle.close()
+    neatload_io.remove_leftovers()  # what atexit runs
+    assert not result.work_dir.exists()

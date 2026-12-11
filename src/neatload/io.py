@@ -26,12 +26,15 @@ flat no matter how big the file is.
 
 from __future__ import annotations
 
+import atexit
 import codecs
 import csv
 import math
 import random
 import shutil
 import tempfile
+import time
+import warnings
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -95,7 +98,8 @@ class PrepassResult:
         return pl.scan_csv(self.read_path, schema=schema, empty_string_is_null=False)
 
     def close(self) -> None:
-        shutil.rmtree(self.work_dir, ignore_errors=True)
+        """Delete the temp files. Safe to call more than once."""
+        remove_work_dir(self.work_dir)
 
     def __enter__(self) -> Self:
         return self
@@ -107,6 +111,54 @@ class PrepassResult:
         tb: TracebackType | None,
     ) -> None:
         self.close()
+
+
+# --- temp files -----------------------------------------------------------
+#
+# On Windows a file can't be deleted while any handle to it is open (an
+# antivirus scan, an editor, a reader that hasn't been closed yet). So
+# deletion retries briefly, then warns loudly instead of failing silently,
+# and tries once more when Python exits.
+
+REMOVE_ATTEMPTS = 5
+REMOVE_DELAY_SECONDS = 0.1
+_leftovers: set[Path] = set()
+
+
+def _try_remove(path: Path, attempts: int) -> bool:
+    for attempt in range(1, attempts + 1):
+        try:
+            shutil.rmtree(path)
+        except FileNotFoundError:
+            return True
+        except OSError:
+            if attempt < attempts:
+                time.sleep(REMOVE_DELAY_SECONDS * attempt)
+            continue
+        return True
+    return False
+
+
+def remove_work_dir(path: Path) -> None:
+    """Delete a temp work dir; if a file in it is still open, warn and retry at exit."""
+    if _try_remove(path, REMOVE_ATTEMPTS):
+        _leftovers.discard(path)
+        return
+    _leftovers.add(path)
+    warnings.warn(
+        f"Couldn't delete neatload temp files in {path}: a file there is still open. "
+        "Will retry when Python exits; if it's still there, delete it by hand.",
+        ResourceWarning,
+        stacklevel=2,
+    )
+
+
+@atexit.register
+def remove_leftovers() -> None:
+    """Last try for temp dirs that couldn't be deleted earlier."""
+    for path in list(_leftovers):
+        if _try_remove(path, 1):
+            _leftovers.discard(path)
 
 
 class _Reservoir:
@@ -201,7 +253,7 @@ def prepass(
                 f"{_bad_byte(err)}). Check the file's encoding and re-export it as UTF-8."
             ) from err
     except BaseException:
-        shutil.rmtree(work_dir, ignore_errors=True)
+        remove_work_dir(work_dir)
         raise
 
 
