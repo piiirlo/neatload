@@ -1,18 +1,44 @@
 [project]
 name = "neatload"
 version = "0.1.0"
-description = "Add your description here"
+description = "Turn messy vendor CSVs into typed, compressed Parquet plus a CREATE TABLE statement, without silently corrupting data."
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+keywords = ["csv", "parquet", "etl", "data-cleaning", "type-inference", "postgres", "ddl", "polars"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Database",
+    "Topic :: Scientific/Engineering :: Information Analysis",
+    "Topic :: Utilities",
+    "Typing :: Typed",
+]
 authors = [
     { name = "mohamed_taouil", email = "mohamedtaouil666@gmail.com" }
 ]
-requires-python = ">=3.12"
+requires-python = ">=3.11"
 dependencies = [
     "polars>=2.2.0",
     "pyarrow>=26.0.1",
     "pydantic>=2.14.4",
     "typer>=0.29.3",
 ]
+
+[project.urls]
+# Placeholders: replace OWNER once the repository is public.
+Homepage = "https://github.com/OWNER/neatload"
+Repository = "https://github.com/OWNER/neatload"
+Issues = "https://github.com/OWNER/neatload/issues"
+Changelog = "https://github.com/OWNER/neatload/releases"
 
 [project.scripts]
 neatload = "neatload.cli:main"
