@@ -96,9 +96,9 @@ def validate(
 
     reasons = [
         pl.when(pl.col(failed[i])).then(
-            pl.lit(f'{c.name}: "')
+            pl.lit(f"{c.name}: '")
             + pl.col(text[i])
-            + pl.lit(f'" is not a valid {c.type.value}')
+            + pl.lit(f"' is not a valid {c.type.value}")
         )
         for i, c in enumerate(columns)
     ]

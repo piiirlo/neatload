@@ -101,9 +101,9 @@ def test_company_x_rejects_exactly_the_expected_records(company_x: CompanyX) -> 
 def test_company_x_reasons(company_x: CompanyX) -> None:
     _, rejects, _ = company_x
     assert [r["_reasons"] for r in rejects] == [
-        'order_date: "2024-13-45" is not a valid date',
-        'price: "twelve dollars" is not a valid decimal',
-        'qty: "lots" is not a valid integer',
+        "order_date: '2024-13-45' is not a valid date",
+        "price: 'twelve dollars' is not a valid decimal",
+        "qty: 'lots' is not a valid integer",
     ]
     for reject, column in zip(
         rejects, EXPECTED_REJECTS["company_x_orders.csv"].values()
@@ -201,7 +201,7 @@ def test_two_failures_in_one_row_give_one_reject_with_both_reasons(
     assert len(rejects) == 1
     assert rejects[0]["_record_number"] == "5"
     assert rejects[0]["_reasons"] == (
-        'price: "twelve" is not a valid decimal | qty: "lots" is not a valid integer'
+        "price: 'twelve' is not a valid decimal | qty: 'lots' is not a valid integer"
     )
     assert result.rows_good == 58
 
@@ -221,9 +221,9 @@ def test_ragged_and_cast_failures_share_one_file_in_record_order(
     _, rejects, result = _run(_write(tmp_path, "\n".join(lines) + "\n"), tmp_path)
     assert [r["_record_number"] for r in rejects] == ["2", "3", "5", "6", "8"]
     reasons = [r["_reasons"] for r in rejects]
-    assert reasons[0] == 'qty: "two" is not a valid integer'
+    assert reasons[0] == "qty: 'two' is not a valid integer"
     assert reasons[1] == "expected 3 fields, got 2"
-    assert reasons[2] == 'qty: "multi\nline" is not a valid integer'
+    assert reasons[2] == "qty: 'multi\nline' is not a valid integer"
     assert reasons[3] == "expected 3 fields, got 4"
     assert reasons[4].startswith("malformed quoting: ")
     # record 5 spans lines 6-7, so record 6 starts on line 8
