@@ -28,6 +28,7 @@ src/neatload/
   __init__.py      # public API: profile(), clean(), to_parquet()
   cli.py           # Typer app, exit codes, argument parsing only
   models.py        # Pydantic: ColumnSpec, TableSchema, NeatloadConfig, RunReport
+  errors.py        # exceptions carrying their CLI exit code (AmbiguityError = 2, unreadable = 3)
   io.py            # encoding/BOM detection, transcoding, reading as all-strings
   sniff.py         # type inference from a sample, returns TableSchema
   rules.py         # null tokens, regexes, date format candidates, money parsing

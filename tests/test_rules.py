@@ -6,7 +6,7 @@ from decimal import Decimal
 import pytest
 
 from neatload.errors import AmbiguityError
-from neatload.models import DateOrder
+from neatload.models import DateOrder, DecimalSep
 from neatload.rules import (
     NULL_TOKENS,
     AmbiguousDateOrderError,
@@ -398,3 +398,35 @@ def test_dash_and_dot_conflict_raises() -> None:
 
 def test_year_first_dates_never_vote() -> None:
     assert decide_date_order(["2024-01-25", "2024/12/31", "2024-1-5"], "d") is None
+
+
+# --- leading-zero blocking must not catch normal decimals -----------------
+
+
+@pytest.mark.parametrize(
+    ("value", "decimal_sep", "expected"),
+    [
+        ("0", ".", "0"),
+        ("0.50", ".", "0.50"),
+        ("-0.75", ".", "-0.75"),
+        ("$0.99", ".", "0.99"),
+        ("(0.25)", ".", "-0.25"),
+        ("0,50", ",", "0.50"),
+    ],
+)
+def test_zero_led_decimals_parse(
+    value: str, decimal_sep: DecimalSep, expected: str
+) -> None:
+    result = parse_decimal(value, decimal_sep=decimal_sep)
+    assert result is not None and str(result) == expected
+
+
+def test_zero_led_european_decimal_is_detected() -> None:
+    assert detect_decimal_sep(["0,50", "12,00"], "price") == ","
+
+
+@pytest.mark.parametrize("value", ["00123", "007.50", "00,50", "$007.50"])
+def test_leading_zero_values_stay_strings(value: str) -> None:
+    assert parse_decimal(value) is None
+    assert parse_decimal(value, decimal_sep=",") is None
+    assert parse_int(value) is None
