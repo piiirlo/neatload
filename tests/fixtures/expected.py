@@ -51,7 +51,8 @@ EXPECTED: dict[str, dict[str, str]] = {
     # Every part <= 12. Auto mode must exit 2 (see EXPECTED_EXIT_CODES);
     # with --date-order mdy or dmy it is a date.
     "dates_ambiguous.csv": {"id": "integer", "order_date": "date"},
-    # $, thousands commas, (45.00) negatives.
+    # $, thousands commas, (45.00) negatives, currency symbol/code with
+    # whitespace on either side.
     "prices_us.csv": {"id": "integer", "price": "decimal"},
     # 1.234,50 style; decimal separator detected per column.
     "prices_european.csv": {"id": "integer", "price": "decimal"},
@@ -76,6 +77,12 @@ EXPECTED: dict[str, dict[str, str]] = {
     },
     # yes/no/Y/N in mixed case.
     "booleans.csv": {"id": "integer", "active": "boolean"},
+    # One short row, one long row (both rejects). Quoted fields with the
+    # delimiter, a newline and escaped quotes must count as one field each.
+    "ragged_rows.csv": {"id": "integer", "name": "string", "quantity": "integer"},
+    # 18/20 valid dates (90%): under --min-match 0.98 but over 80%, so it
+    # stays string with a near-miss warning (see EXPECTED_WARNINGS).
+    "near_miss.csv": {"id": "integer", "event_date": "string"},
     # UTF-8 BOM + CRLF + ugly headers + mixed ISO/US dates + $ and (x)
     # prices + messy emails + null tokens + zips + yes/no flags, and three
     # rows that must go to rejects.
@@ -114,13 +121,25 @@ EXPECTED_SEMANTIC: dict[str, dict[str, str]] = {
     "company_x_orders.csv": {"customer_email": "email"},
 }
 
-# Rows that must go to rejects, by order_id -> the column that fails.
+# Rows that must go to rejects: first-field value (the row id) -> text the
+# reject reason must contain. For a failed cast that is the column name; for
+# a ragged row it is the exact reason from CLAUDE.md.
 EXPECTED_REJECTS: dict[str, dict[str, str]] = {
     "company_x_orders.csv": {
         "1013": "order_date",  # 2024-13-45
         "1017": "price",  # "twelve dollars"
         "1021": "qty",  # "lots"
     },
+    "ragged_rows.csv": {
+        "4": "expected 3 fields, got 2",
+        "5": "expected 3 fields, got 4",
+    },
+}
+
+# Near-miss warnings: column -> (type it almost was, match rate, values that
+# didn't match).
+EXPECTED_WARNINGS: dict[str, dict[str, tuple[str, float, tuple[str, ...]]]] = {
+    "near_miss.csv": {"event_date": ("date", 0.9, ("TBD", "2024-02-30"))},
 }
 
 # Good rows each file should load (rejects excluded).
@@ -128,7 +147,7 @@ EXPECTED_ROW_COUNTS: dict[str, int] = {
     "dates_mixed_iso_us.csv": 8,
     "dates_dd_mm.csv": 8,
     "dates_ambiguous.csv": 6,
-    "prices_us.csv": 9,
+    "prices_us.csv": 11,
     "prices_european.csv": 7,
     "emails_messy.csv": 6,
     "null_tokens.csv": len(NULL_TOKEN_VARIANTS) + 2,
@@ -138,11 +157,20 @@ EXPECTED_ROW_COUNTS: dict[str, int] = {
     "crlf.csv": 4,
     "ugly_headers.csv": 4,
     "booleans.csv": 8,
+    "ragged_rows.csv": 6,
+    "near_miss.csv": 20,
     # 400 rows, 3 rejects: 0.75%, under the default --max-reject-rate 0.01.
     "company_x_orders.csv": 397,
 }
 
-# Exit codes in default (auto) mode; files not listed should exit 0.
+# Exit codes with default flags; files not listed should exit 0.
 EXPECTED_EXIT_CODES: dict[str, int] = {
     "dates_ambiguous.csv": 2,
+    # 2 of 8 rows rejected: over --max-reject-rate 0.01 (files still written).
+    "ragged_rows.csv": 1,
+}
+
+# Exit codes with --strict-types, where they differ from the defaults.
+EXPECTED_STRICT_EXIT_CODES: dict[str, int] = {
+    "near_miss.csv": 2,
 }

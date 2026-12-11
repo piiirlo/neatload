@@ -119,6 +119,8 @@ def prices_us(out_dir: Path) -> None:
         "$(7.25)",
         "-3.50",
         " $ 19.99 ",  # padded, space after $
+        "19.99 $",  # symbol after the number
+        "USD 19.99",  # currency code
         "100",
     ]
     _write(out_dir, "prices_us.csv", ["id", "price"], _numbered(values))
@@ -187,6 +189,28 @@ def ugly_headers(out_dir: Path) -> None:
 def booleans(out_dir: Path) -> None:
     values = ["yes", "no", "Y", "N", "Yes", "NO", "y", "n"]
     _write(out_dir, "booleans.csv", ["id", "active"], _numbered(values))
+
+
+def ragged_rows(out_dir: Path) -> None:
+    rows = [
+        ["1", "alpha", "3"],
+        ["2", "beta, the second", "7"],  # quoted: contains the delimiter
+        ["3", "gamma\nspans two lines", "5"],  # quoted: contains a newline
+        ["4", "delta"],  # short: reject
+        ["5", "epsilon", "2", "extra"],  # long: reject
+        ["6", 'zeta "z" six', "9"],  # quoted: contains escaped quotes
+        ["7", "eta", "1"],
+        ["8", "theta", "4"],
+    ]
+    _write(out_dir, "ragged_rows.csv", ["id", "name", "quantity"], rows)
+
+
+def near_miss(out_dir: Path) -> None:
+    start = date(2024, 3, 1)
+    values = [(start + timedelta(days=7 * i)).isoformat() for i in range(20)]
+    values[6] = "TBD"
+    values[13] = "2024-02-30"  # looks like a date, isn't one
+    _write(out_dir, "near_miss.csv", ["id", "event_date"], _numbered(values))
 
 
 # --- the combined file ----------------------------------------------------
@@ -275,6 +299,8 @@ GENERATORS = [
     crlf,
     ugly_headers,
     booleans,
+    ragged_rows,
+    near_miss,
     company_x_orders,
 ]
 
