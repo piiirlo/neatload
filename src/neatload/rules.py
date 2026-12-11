@@ -7,6 +7,7 @@ return None when a value doesn't fit; they never guess.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import unicodedata
 from collections.abc import Iterable, Sequence
@@ -43,8 +44,24 @@ def is_null(value: str | None, tokens: Iterable[str] = NULL_TOKENS) -> bool:
 # --- headers --------------------------------------------------------------
 
 
+# Postgres keeps at most 63 bytes of an identifier (NAMEDATALEN - 1) and
+# silently cuts the rest, so two long names could collide in the database.
+MAX_IDENTIFIER_BYTES = 63
+_HASH_CHARS = 8
+
+
+def _cap(name: str, raw: str) -> str:
+    """Cut a too-long name to a readable prefix + "_" + a hash of the raw header."""
+    if len(name.encode("utf-8")) <= MAX_IDENTIFIER_BYTES:
+        return name
+    digest = hashlib.sha1(raw.encode("utf-8")).hexdigest()[:_HASH_CHARS]
+    prefix = name[: MAX_IDENTIFIER_BYTES - _HASH_CHARS - 1].rstrip("_")
+    return f"{prefix}_{digest}"
+
+
 def normalize_header(name: str) -> str:
-    """Strip, ASCII-fold, split camelCase, lowercase, snake_case, drop junk.
+    """Strip, ASCII-fold, split camelCase, lowercase, snake_case, drop junk,
+    cap at 63 bytes (with a hash suffix when cut).
 
     May return "" (e.g. for "($)"); normalize_headers fills those in.
     """
@@ -52,7 +69,7 @@ def normalize_header(name: str) -> str:
     s = unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
     s = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", s)  # customerEmail, OrderID
     s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", s)  # HTTPServer
-    return re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_")
+    return _cap(re.sub(r"[^a-z0-9]+", "_", s.lower()).strip("_"), name)
 
 
 def normalize_headers(names: Sequence[str]) -> list[str]:
@@ -62,8 +79,9 @@ def normalize_headers(names: Sequence[str]) -> list[str]:
     for position, raw in enumerate(names, start=1):
         base = normalize_header(raw) or f"column_{position}"
         name, n = base, 2
-        while name in used:
-            name, n = f"{base}_{n}", n + 1
+        while name in used:  # the suffix must still fit in 63 bytes
+            suffix = f"_{n}"
+            name, n = base[: MAX_IDENTIFIER_BYTES - len(suffix)] + suffix, n + 1
         used.add(name)
         result.append(name)
     return result

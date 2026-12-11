@@ -322,3 +322,17 @@ def test_real_stdout_is_byte_identical_to_the_sql_file(tmp_path: Path) -> None:
     assert proc.stderr == b""
     assert proc.stdout == (tmp_path / "crlf.sql").read_bytes()
     assert b"\r\n" not in proc.stdout
+
+
+def test_long_headers_are_capped_and_listed_as_renames(tmp_path: Path) -> None:
+    prefix = "Total amount invoiced to the customer for the billing period ending in"
+    src = tmp_path / "long.csv"
+    src.write_text(f"{prefix} March,{prefix} April\n1,2\n", encoding="utf-8")
+    result = _cli(src)
+    assert result.exit_code == 0, result.stderr
+    names = pl.read_parquet(tmp_path / "long.parquet").columns
+    assert len(set(names)) == 2 and all(len(n) <= 63 for n in names)
+    assert "Header renames:" in result.stderr
+    for name in names:
+        assert f"->  {name}" in result.stderr
+        assert f"    {name} BIGINT NOT NULL" in result.stdout

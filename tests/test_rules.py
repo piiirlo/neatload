@@ -8,6 +8,7 @@ import pytest
 from neatload.errors import AmbiguityError
 from neatload.models import DateOrder, DecimalSep
 from neatload.rules import (
+    MAX_IDENTIFIER_BYTES,
     NULL_TOKENS,
     AmbiguousDateOrderError,
     AmbiguousDecimalSepError,
@@ -483,3 +484,50 @@ def test_is_email(value: str) -> None:
 )
 def test_is_not_email(value: str) -> None:
     assert not is_email(value)
+
+
+# --- identifier length (Postgres: 63 bytes) -------------------------------
+
+LONG_PREFIX = (
+    "Total amount invoiced to the customer for the billing period ending in"  # 70 chars
+)
+
+
+def test_long_headers_sharing_70_chars_get_distinct_capped_names() -> None:
+    assert len(LONG_PREFIX) == 70
+    raw = [LONG_PREFIX + "March (USD)", LONG_PREFIX + "April (USD)"]
+    names = normalize_headers(raw)
+    assert len(set(names)) == 2
+    for name in names:
+        assert len(name.encode("utf-8")) <= MAX_IDENTIFIER_BYTES
+        assert name.startswith("total_amount_invoiced_to_the_customer_for")  # readable
+    assert normalize_headers(raw) == names  # deterministic
+
+
+def test_short_headers_are_not_capped() -> None:
+    name = "a" * MAX_IDENTIFIER_BYTES
+    assert normalize_header(name) == name
+
+
+def test_capped_name_has_hash_suffix_from_raw_header() -> None:
+    capped = normalize_header("x" * 100)
+    assert len(capped) == MAX_IDENTIFIER_BYTES
+    assert capped[:-9] == "x" * 54 and capped[-9] == "_"
+    assert capped != normalize_header("x" * 101)
+
+
+def test_dedupe_after_cutting_stays_within_limit() -> None:
+    raw = ["y" * 100, "y" * 100, "y" * 100]
+    names = normalize_headers(raw)
+    assert len(set(names)) == 3
+    assert all(len(n) <= MAX_IDENTIFIER_BYTES for n in names)
+    assert names[1].endswith("_2") and names[2].endswith("_3")
+
+
+def test_long_table_name_is_capped() -> None:
+    from pathlib import Path
+
+    from neatload.models import NeatloadConfig
+
+    cfg = NeatloadConfig(input_path=Path("in.csv"), output=Path("z" * 80 + ".parquet"))
+    assert len(cfg.resolved_table_name) == MAX_IDENTIFIER_BYTES
