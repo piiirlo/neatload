@@ -124,6 +124,8 @@ class NeatloadConfig(_Model):
     date_order: DateOrder = DateOrder.auto
     decimal_sep: Literal["auto", ".", ","] = "auto"
     sample_rows: int = Field(default=10_000, gt=0)
+    # Rows cleaned and validated at a time: caps memory whatever the file size.
+    batch_rows: int = Field(default=25_000, gt=0)
     min_match: float = Field(default=0.98, gt=0.0, le=1.0)
     max_reject_rate: float = Field(default=0.01, ge=0.0, le=1.0)
     rejects: Path | None = None

@@ -17,8 +17,8 @@ from neatload.errors import AmbiguityError, ConfigError
 from neatload.io import prepass
 from neatload.models import NeatloadConfig, RunReport, TableSchema
 from neatload.sniff import sniff
-from neatload.validate import ValidationRun, run_validation, validate
-from neatload.write import AtomicOutputs, check_outputs, parquet_sink
+from neatload.validate import ValidationRun, run_validation
+from neatload.write import AtomicOutputs, check_outputs
 
 
 class NearMissError(AmbiguityError):
@@ -98,15 +98,20 @@ def to_parquet(config: NeatloadConfig) -> RunResult:
                 "--strict-types: stopping before writing anything.\n"
                 + "\n".join(f"  - {w.message}" for w in sniffed.warnings)
             )
-        schema = resolve_decimal_types(prep.scan(), sniffed.schema, config.null_tokens)
+        schema = resolve_decimal_types(
+            prep.batches(config.batch_rows), sniffed.schema, config.null_tokens
+        )
         lap("decimal pass")
 
         parquet_tmp = out.temp_for(config.output_path)
         rejects_tmp = out.temp_for(config.rejects_path)
         run = run_validation(
-            validate(prep, schema, config.null_tokens),
+            prep,
+            schema,
+            config.null_tokens,
             rejects_path=rejects_tmp,
-            good_sink=parquet_sink(parquet_tmp),
+            parquet_path=parquet_tmp,
+            batch_rows=config.batch_rows,
         )
         lap("validate+write")
         rows_rejected = prep.total_records - run.rows_good

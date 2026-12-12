@@ -218,21 +218,26 @@ rows (`scripts/make_big_file.py` generates it). Laptop: Intel Core i7-8665U
 | input | 800.1 MB CSV, 10,220,000 records |
 | output | 41.9 MB Parquet (about 19x smaller), 10,209,780 rows |
 | rejected | 10,220 rows (0.10%): 6,132 bad values, 4,088 wrong field counts, every one accounted for |
-| wall time | 410-446 s over three runs (about 7 minutes, ~2 MB/s) |
-| peak memory | about 2.3 GB for the whole process |
-| temporary disk | about 1 GB (a 953 MB normalized copy in your temp folder, plus the outputs before they're renamed into place), deleted at the end |
+| wall time | 142 s (about 5.6 MB/s) |
+| peak memory | 456 MiB for the whole process |
+| temporary disk | a 345 MB normalized copy in your temp folder (plus the outputs before they're renamed into place), deleted at the end |
 
-Where the time goes (one run): reading and checking every record 232 s,
-type sniffing 4 s, the full-file decimal width pass 111 s, cleaning,
-validating and writing 96 s. v0.1 is built for correctness first; speed and
-memory work is next on the list.
+Where the time goes: reading and checking every record 75 s, type sniffing
+1 s, the full-file decimal width pass 13 s, cleaning, validating and writing
+51 s.
+
+Memory doesn't grow with the file: neatload cleans 25,000 rows at a time
+(`--batch-rows`). Peak memory was 377 MiB on a 50 MB file and 427 MiB on the
+800 MB one (measured in-process; the 456 MiB above also counts the launcher
+processes). Smaller batches use less memory and run a little slower; the
+output is the same whatever the batch size.
 
 ## Options
 
 ```
 neatload INPUT [--output PATH] [--sql-dialect postgres] [--table-name NAME]
                [--date-order auto|mdy|dmy|ymd] [--decimal-sep auto|.|,]
-               [--sample-rows 10000] [--min-match 0.98]
+               [--sample-rows 10000] [--batch-rows 25000] [--min-match 0.98]
                [--max-reject-rate 0.01] [--rejects PATH] [--strict-types] [--quiet]
                [--overwrite] [--report-json PATH]
 ```
@@ -244,6 +249,7 @@ neatload INPUT [--output PATH] [--sql-dialect postgres] [--table-name NAME]
 | `--date-order` | Day/month order for dates like `03/04/2024`. `auto` decides per column and stops if it can't. |
 | `--decimal-sep` | `.` or `,` as the decimal separator. `auto` detects `1.234,50` per column and stops on values like `1,234` that could be either. |
 | `--sample-rows` | Rows sampled (from the whole file, reproducibly) to decide column types. |
+| `--batch-rows` | Rows cleaned at a time (default 25,000). Caps memory; doesn't change the output. |
 | `--min-match` | Share of sampled values that must parse for a column to get a type. |
 | `--max-reject-rate` | Exit 1 if more than this share of rows is rejected (files are still written). |
 | `--strict-types` | Stop (exit 2, nothing written) if a column only nearly fits a type. |

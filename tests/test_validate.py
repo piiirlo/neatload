@@ -29,7 +29,7 @@ from neatload.rules import (
     parse_int,
 )
 from neatload.sniff import sniff
-from neatload.validate import REJECT_COLUMNS, ValidationRun, run_validation, validate
+from neatload.validate import REJECT_COLUMNS, ValidationRun, run_validation
 from tests.fixtures.expected import EXPECTED_REJECTS
 from tests.fixtures.load import read_rows
 from tests.fixtures.make_fixtures import DATA_DIR
@@ -52,10 +52,16 @@ def _run(
 ) -> tuple[pl.DataFrame, list[dict[str, str]], ValidationRun]:
     """Validate a file; return good rows, rejects (as the csv module reads them), stats."""
     rejects_path = tmp_path / "rejects.csv"
+    parquet_path = tmp_path / "good.parquet"
     with prepass(path) as prep:
-        validation = validate(prep, _schema(prep), NULL_TOKENS)
-        result = run_validation(validation, rejects_path=rejects_path)
-        good = validation.good.collect()
+        result = run_validation(
+            prep,
+            _schema(prep),
+            NULL_TOKENS,
+            rejects_path=rejects_path,
+            parquet_path=parquet_path,
+        )
+    good = pl.read_parquet(parquet_path)
     with rejects_path.open(encoding="utf-8", newline="") as f:
         rejects = list(csv.DictReader(f))
     return good, rejects, result

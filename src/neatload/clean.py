@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
+from typing import Any
 
 import polars as pl
 
@@ -113,13 +114,16 @@ class DecimalTooWideError(AmbiguityError):
 
 
 def resolve_decimal_types(
-    lf: pl.LazyFrame, schema: TableSchema, null_tokens: Iterable[str]
+    data: pl.LazyFrame | Iterable[pl.DataFrame],
+    schema: TableSchema,
+    null_tokens: Iterable[str],
 ) -> TableSchema:
     """Set every decimal column's precision and scale from the FULL file.
 
     The sample only sets the type; a value it never saw could be wider, and a
-    narrower Decimal cast rounds. One lazy aggregation finds, per column, the
-    most digits before and after the separator over every row:
+    narrower Decimal cast rounds. An aggregation finds, per column, the most
+    digits before and after the separator over every row (data is the whole
+    file as one LazyFrame, or as batches: then it's a running max):
     scale = most fractional digits, precision = integer digits + scale + 4
     headroom, capped at 38. Raises DecimalTooWideError (exit 2) past 38.
     """
@@ -154,9 +158,11 @@ def resolve_decimal_types(
             num.get(int_len.arg_max()).alias(f"int_ex_{i}"),
             num.get(frac_len.arg_max()).alias(f"frac_ex_{i}"),
         ]
-    row = (
-        lf.select(nums).with_columns(lengths).select(aggs).collect().row(0, named=True)
-    )
+    frames = [data] if isinstance(data, pl.LazyFrame) else (b.lazy() for b in data)
+    row: dict[str, Any] = {}
+    for frame in frames:
+        part = frame.select(nums).with_columns(lengths).select(aggs).collect()
+        _keep_widest(row, part.row(0, named=True), len(decimals))
 
     updated: dict[str, ColumnSpec] = {}
     for i, col in enumerate(decimals):
@@ -174,6 +180,20 @@ def resolve_decimal_types(
             update={"precision": precision, "scale": scale}
         )
     return TableSchema(columns=[updated.get(c.name, c) for c in schema.columns])
+
+
+def _keep_widest(best: dict[str, Any], part: dict[str, Any], columns: int) -> None:
+    """Merge one batch's widths into the running max. Strictly greater only,
+    so the example kept is the first widest value, as in a whole-file pass."""
+    for i in range(columns):
+        for kind in ("int", "frac"):
+            key, example = f"{kind}_{i}", f"{kind}_ex_{i}"
+            if part[key] is not None and (
+                best.get(key) is None or part[key] > best[key]
+            ):
+                best[key], best[example] = part[key], part[example]
+            best.setdefault(key, None)
+            best.setdefault(example, None)
 
 
 def decimal_expr(spec: ColumnSpec, null_tokens: Iterable[str]) -> pl.Expr:

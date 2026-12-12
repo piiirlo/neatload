@@ -11,17 +11,21 @@ One pass over the file, line by line, never holding it in memory:
   a rejects-part file with their record number, line number and raw text
 * a fixed-seed reservoir sample is drawn from the whole file
 
-Polars then reads the good records lazily from a normalized UTF-8 copy
-written during the same pass. Why a copy rather than pointing Polars at the
+Polars then reads the good records lazily from a normalized copy written
+during the same pass, as Parquet (every column a string, plus int64 record
+and line numbers), in batches of COPY_BATCH_ROWS rows. Why a copy rather than pointing Polars at the
 original: Polars and the csv module disagree on some inputs (old-Mac '\\r'
 line endings, a quote right after a closing quote, short rows that Polars
 pads with nulls, blank lines that Polars turns into all-null rows). If they
 disagree, record numbers drift and rows get dropped or shifted with no
 trace. With a copy, the csv module is the only parser, Polars only ever sees
-canonical CSV, ragged rows are left out by construction, transcoding comes
-free, and each row carries its own record and line number. The cost is a
-temp file the size of the input, written in a streaming way: memory stays
-flat no matter how big the file is.
+already-split values, ragged rows are left out by construction, transcoding
+comes free, and each row carries its own record and line number. The cost
+is a temp file (compressed, so smaller than the input), written in a
+streaming way: memory stays flat no matter how big the file is. Parquet
+rather than CSV because Polars reads it in bounded row groups (its CSV
+reader's memory grew with the file) and writing it is cheaper than
+re-serializing every row as CSV.
 """
 
 from __future__ import annotations
@@ -42,6 +46,8 @@ from types import TracebackType
 from typing import Any, Self, TextIO
 
 import polars as pl
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from neatload.errors import UnreadableInputError
 from neatload.rules import normalize_headers
@@ -54,6 +60,9 @@ LINE_COL = "__line"  # 1-based physical line where the record starts
 DEFAULT_SAMPLE_ROWS = 10_000
 DEFAULT_SEED = 1729
 DEFAULT_MAX_RAGGED_KEPT = 1_000
+COPY_BATCH_ROWS = 100_000  # rows per write (and row group) of the Parquet copy
+COPY_COMPRESSION = "lz4"  # fast; the copy is read once or twice and deleted
+_ROW_ID_TYPES = [pl.col(RECORD_COL).cast(pl.UInt64), pl.col(LINE_COL).cast(pl.UInt64)]
 RAGGED_HEADER = ["record", "line", "expected_fields", "actual_fields", "reason", "raw"]
 
 
@@ -77,7 +86,7 @@ class PrepassResult:
 
     source: Path
     encoding: str  # "utf-8", "utf-8-sig" or "cp1252"
-    read_path: Path  # normalized UTF-8 copy holding only the good records
+    read_path: Path  # normalized Parquet copy holding only the good records
     header: list[str]  # raw header, as in the file
     columns: list[str]  # clean names, as used in read_path
     total_records: int  # every record, header and blank lines excluded
@@ -92,11 +101,41 @@ class PrepassResult:
 
     def scan(self) -> pl.LazyFrame:
         """Good records as a LazyFrame: every column String, plus RECORD_COL and LINE_COL."""
-        schema = {name: pl.String for name in self.columns}
-        schema |= {RECORD_COL: pl.UInt64, LINE_COL: pl.UInt64}
-        # empty_string_is_null=False: an empty field stays "", so null handling
+        # An empty field is "" in the copy, never null, so null handling
         # happens in one place (the null tokens), not in the reader.
-        return pl.scan_csv(self.read_path, schema=schema, empty_string_is_null=False)
+        return pl.scan_parquet(self.read_path).with_columns(_ROW_ID_TYPES)
+
+    def batches(self, batch_rows: int) -> Iterator[pl.DataFrame]:
+        """Good records in file order, at most batch_rows at a time, with the
+        same columns and types as scan(). Memory is bounded by batch_rows.
+
+        Each batch is its own sliced scan of the copy. (pyarrow's
+        ParquetFile.iter_batches looked like the obvious tool, but its memory
+        grew with the file: 473 MiB over an 800 MB input, against 167 MiB
+        for slices.)"""
+        for offset in range(0, self.good_records, batch_rows):
+            yield self.scan().slice(offset, batch_rows).collect()
+
+    def scan_ragged(self) -> pl.LazyFrame:
+        """Ragged and malformed records as rejects: _record_number,
+        _line_number, _reasons, _raw (in record order)."""
+        return pl.scan_csv(
+            self.ragged_path,
+            schema={
+                "record": pl.UInt64,
+                "line": pl.UInt64,
+                "expected_fields": pl.String,
+                "actual_fields": pl.String,
+                "reason": pl.String,
+                "raw": pl.String,
+            },
+            empty_string_is_null=False,
+        ).select(
+            pl.col("record").alias("_record_number"),
+            pl.col("line").alias("_line_number"),
+            pl.col("reason").alias("_reasons"),
+            pl.col("raw").alias("_raw"),
+        )
 
     def close(self) -> None:
         """Delete the temp files. Safe to call more than once."""
@@ -274,12 +313,12 @@ def _bad_byte(err: UnicodeDecodeError) -> str:
 
 def _run(path: Path, encoding: str, work_dir: Path, opts: _Options) -> PrepassResult:
     """One full pass in one encoding. A UnicodeDecodeError means: try the next one."""
-    read_path = work_dir / "good.csv"
+    read_path = work_dir / "good.parquet"
     ragged_path = work_dir / "ragged.csv"
     try:
         with (
             path.open(encoding=encoding, newline="") as src,
-            read_path.open("w", encoding="utf-8", newline="") as good_out,
+            _ParquetCopy(read_path) as good_out,
             ragged_path.open("w", encoding="utf-8", newline="") as ragged_out,
         ):
             counts = _split_records(path, src, good_out, ragged_out, opts)
@@ -295,8 +334,70 @@ def _run(path: Path, encoding: str, work_dir: Path, opts: _Options) -> PrepassRe
     )
 
 
+class _ParquetCopy:
+    """Collects good records and writes them as Parquet, COPY_BATCH_ROWS at a time."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self._writer: pq.ParquetWriter | None = None
+        self._schema: pa.Schema | None = None
+        self._rows: list[list[str]] = []
+        self._records: list[int] = []
+        self._lines: list[int] = []
+        self._batches = 0
+
+    def start(self, columns: list[str]) -> None:
+        self._schema = pa.schema(
+            [pa.field(name, pa.string()) for name in columns]
+            + [pa.field(RECORD_COL, pa.int64()), pa.field(LINE_COL, pa.int64())]
+        )
+        self._writer = pq.ParquetWriter(
+            self.path, self._schema, compression=COPY_COMPRESSION
+        )
+
+    def add(self, fields: list[str], record: int, line: int) -> None:
+        self._rows.append(fields)
+        self._records.append(record)
+        self._lines.append(line)
+        if len(self._rows) >= COPY_BATCH_ROWS:
+            self.flush()
+
+    def flush(self) -> None:
+        if self._writer is None or self._schema is None:
+            return
+        width = len(self._schema) - 2
+        columns = list(zip(*self._rows, strict=True)) if self._rows else [()] * width
+        arrays = [pa.array(col, pa.string()) for col in columns]
+        arrays += [
+            pa.array(self._records, pa.int64()),
+            pa.array(self._lines, pa.int64()),
+        ]
+        self._writer.write_batch(
+            pa.RecordBatch.from_arrays(arrays, schema=self._schema)
+        )
+        self._rows, self._records, self._lines = [], [], []
+        self._batches += 1
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        if self._writer is None:
+            return
+        try:
+            if exc_type is None and (self._rows or self._batches == 0):
+                self.flush()  # last batch; an empty one keeps a file with no rows valid
+        finally:
+            self._writer.close()  # always, so the file can be deleted or rewritten
+
+
 def _split_records(
-    path: Path, src: TextIO, good_out: TextIO, ragged_out: TextIO, opts: _Options
+    path: Path, src: TextIO, good_out: _ParquetCopy, ragged_out: TextIO, opts: _Options
 ) -> dict[str, Any]:
     """Parse src record by record: good ones to good_out, ragged ones to ragged_out."""
     pending: list[str] = []  # physical lines of the record being parsed
@@ -307,7 +408,6 @@ def _split_records(
             yield line
 
     reader = csv.reader(tapped(), strict=True)
-    good_writer = csv.writer(good_out, lineterminator="\n")
     ragged_writer = csv.writer(ragged_out, lineterminator="\n")
     ragged_writer.writerow(RAGGED_HEADER)
 
@@ -336,13 +436,13 @@ def _split_records(
                     f"Can't parse the header of {path.name} on line {start_line}: {error}."
                 )
             header, expected = fields, len(fields)
-            good_writer.writerow([*normalize_headers(header), RECORD_COL, LINE_COL])
+            good_out.start(normalize_headers(header))
             continue
 
         total += 1
         if fields is not None and len(fields) == expected:
             good += 1
-            good_writer.writerow([*fields, total, start_line])
+            good_out.add(fields, total, start_line)
             reservoir.offer(total, fields)
             continue
 

@@ -231,6 +231,7 @@ def test_binary_input_exits_3(tmp_path: Path) -> None:
         (["--decimal-sep", ";"], "--decimal-sep"),
         (["--sql-dialect", "oracle"], "--sql-dialect"),
         (["--sample-rows", "0"], "--sample-rows"),
+        (["--batch-rows", "0"], "--batch-rows"),
     ],
 )
 def test_bad_options_exit_2(tmp_path: Path, args: list[str], flag: str) -> None:
@@ -337,3 +338,106 @@ def test_long_headers_are_capped_and_listed_as_renames(tmp_path: Path) -> None:
     for name in names:
         assert f"->  {name}" in result.stderr
         assert f"    {name} BIGINT NOT NULL" in result.stdout
+
+
+# --- batches (--batch-rows) -------------------------------------------------
+
+TIMING_FIELDS = {"duration_seconds", "stage_seconds", "generated_at", "temp_bytes"}
+
+
+def _run_in(folder: Path, fixture: str, *args: str) -> dict[str, object]:
+    """Run the CLI on a fixture copy; return everything a batch size must not change."""
+    folder.mkdir()
+    src = _copy(fixture, folder)
+    result = _cli(src, "--report-json", folder / "report.json", *args)
+    stem = src.stem
+    rejects = folder / f"{stem}_rejects.csv"
+    report = json.loads((folder / "report.json").read_text(encoding="utf-8"))
+    for key in TIMING_FIELDS:
+        report.pop(key)
+    return {
+        "exit": result.exit_code,
+        "stdout": _without_timestamp(result.stdout),
+        "parquet": pl.read_parquet(folder / f"{stem}.parquet"),
+        "rejects": rejects.read_bytes() if rejects.exists() else None,
+        "report": json.dumps(report, sort_keys=True).replace(
+            str(folder).replace("\\", "\\\\"), ""
+        ),
+    }
+
+
+def _assert_same(a: dict[str, object], b: dict[str, object]) -> None:
+    pa_, pb = a.pop("parquet"), b.pop("parquet")
+    assert isinstance(pa_, pl.DataFrame) and isinstance(pb, pl.DataFrame)
+    assert pa_.schema == pb.schema and pa_.equals(pb)
+    assert a == b
+
+
+@pytest.mark.parametrize("fixture", ["company_x_orders.csv", "ragged_rows.csv"])
+@pytest.mark.parametrize("batch_rows", ["1", "2", "7"])
+def test_tiny_batches_give_the_same_results(
+    tmp_path: Path, fixture: str, batch_rows: str
+) -> None:
+    one_batch = _run_in(tmp_path / "one", fixture)
+    tiny = _run_in(tmp_path / "tiny", fixture, "--batch-rows", batch_rows)
+    _assert_same(one_batch, tiny)
+
+
+def test_no_good_rows_at_all(tmp_path: Path) -> None:
+    src = tmp_path / "all_ragged.csv"
+    src.write_text("a,b\n1,2,3\n4\n5,6,7\n", encoding="utf-8")
+    result = _cli(src, "--batch-rows", "2")
+    assert result.exit_code == 1  # 100% rejected
+    df = pl.read_parquet(tmp_path / "all_ragged.parquet")
+    assert df.height == 0 and df.columns == ["a", "b"]
+    with (tmp_path / "all_ragged_rejects.csv").open(encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    assert [r["_record_number"] for r in rows] == ["1", "2", "3"]
+
+
+def test_widest_decimal_in_a_later_batch_sets_the_scale(tmp_path: Path) -> None:
+    src = tmp_path / "prices.csv"
+    rows = [f"{i},1.5" for i in range(1, 101)] + ["101,2.125"]
+    src.write_text("id,price\n" + "\n".join(rows) + "\n", encoding="utf-8")
+    result = _cli(src, "--batch-rows", "10", "--sample-rows", "50")
+    assert result.exit_code == 0, result.stderr
+    price = pl.read_parquet(tmp_path / "prices.parquet")["price"]
+    assert price.dtype == pl.Decimal(8, 3)  # 1 + 3 + 4 headroom
+    assert str(price[-1]) == "2.125"  # not rounded
+
+
+def test_too_wide_decimal_error_is_the_same_in_batches(tmp_path: Path) -> None:
+    src = tmp_path / "wide.csv"
+    rows = [f"{i},1.5" for i in range(1, 101)] + [
+        "101,1" + "2" * 40 + ".5",
+        "102,9" * 1,
+    ]
+    src.write_text("id,price\n" + "\n".join(rows) + "\n", encoding="utf-8")
+    whole = _cli(src, "--sample-rows", "50")
+    batched = _cli(src, "--sample-rows", "50", "--batch-rows", "3")
+    assert whole.exit_code == batched.exit_code == 2
+    assert whole.stderr == batched.stderr and "price" in whole.stderr
+
+
+def test_crash_inside_a_batch_leaves_no_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An error raised while Polars is pulling batches into the Parquet sink
+    still becomes exit 4, and nothing (final or temp) is left behind."""
+    import neatload.validate
+
+    real = neatload.validate._plans
+    calls = {"n": 0}
+
+    def flaky(*args: object, **kwargs: object) -> object:
+        calls["n"] += 1
+        if calls["n"] == 4:  # 1 schema probe, then batches: fail in the 3rd
+            raise RuntimeError("disk on fire")
+        return real(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(neatload.validate, "_plans", flaky)
+    src = _copy("company_x_orders.csv", tmp_path)
+    result = _cli(src, "--batch-rows", "50")
+    assert result.exit_code == EXIT_INTERNAL_ERROR
+    assert "disk on fire" in result.stderr
+    assert _files(tmp_path) == ["company_x_orders.csv"]

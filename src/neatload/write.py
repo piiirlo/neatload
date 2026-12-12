@@ -5,8 +5,8 @@ hidden temp name in the same folder, then renamed into place once the whole
 run has succeeded. A crash never leaves a partial file under a final name,
 and the rename stays on one volume, so it's a plain os.replace.
 
-validate.run_validation runs the actual sinks in one pass; this module only
-hands it the sink functions and temp paths.
+validate.run_validation cleans the data batch by batch; sink_batches streams
+the good rows of every batch into the one Parquet file.
 """
 
 from __future__ import annotations
@@ -14,12 +14,13 @@ from __future__ import annotations
 import contextlib
 import os
 import uuid
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 from types import TracebackType
 from typing import Self
 
 import polars as pl
+from polars.io.plugins import register_io_source
 
 from neatload.errors import ConfigError
 
@@ -42,19 +43,36 @@ def check_outputs(paths: Iterable[Path], *, overwrite: bool) -> None:
         )
 
 
-def parquet_sink(path: Path) -> Callable[[pl.LazyFrame], pl.LazyFrame]:
-    """A lazy Parquet sink: zstd, column statistics, fixed row group size."""
+def sink_batches(
+    batches: Iterator[pl.DataFrame], schema: pl.Schema, path: Path
+) -> None:
+    """Stream batches into one Parquet file: zstd, column statistics, row
+    groups of exactly PARQUET_ROW_GROUP_SIZE rows (whatever the batch size).
 
-    def sink(lf: pl.LazyFrame) -> pl.LazyFrame:
-        return lf.sink_parquet(
-            path,
-            compression=PARQUET_COMPRESSION,
-            statistics=True,
-            row_group_size=PARQUET_ROW_GROUP_SIZE,
-            lazy=True,
-        )
+    Polars' sink_parquet pulls the batches one at a time through a Python
+    IO source, so only a batch or two is in memory. Polars writes the file
+    rather than pyarrow's ParquetWriter, whose defaults (dictionary-encoding
+    every column, decimals as 16-byte binary) made it 2.5x bigger.
+    """
 
-    return sink
+    def source(
+        with_columns: list[str] | None,
+        predicate: pl.Expr | None,
+        n_rows: int | None,
+        batch_size: int | None,
+    ) -> Iterator[pl.DataFrame]:
+        # A plain sink asks for every column and row; anything else would
+        # mean Polars is skipping data, which must never happen silently.
+        assert predicate is None and n_rows is None, "sink_batches can't filter rows"
+        for batch in batches:
+            yield batch if with_columns is None else batch.select(with_columns)
+
+    register_io_source(source, schema=schema).sink_parquet(
+        path,
+        compression=PARQUET_COMPRESSION,
+        statistics=True,
+        row_group_size=PARQUET_ROW_GROUP_SIZE,
+    )
 
 
 class AtomicOutputs:

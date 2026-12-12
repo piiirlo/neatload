@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+import polars as pl
 import pytest
 
 from neatload.errors import ConfigError
@@ -64,3 +65,32 @@ def test_creates_missing_output_folder(tmp_path: Path) -> None:
         out.write_text(final, "x")
         out.commit()
     assert final.read_text(encoding="utf-8") == "x"
+
+
+def test_sink_batches_writes_fixed_row_groups(tmp_path: Path) -> None:
+    import pyarrow.parquet as pq
+
+    from neatload.write import PARQUET_ROW_GROUP_SIZE, sink_batches
+
+    path = tmp_path / "out.parquet"
+    total = 2 * PARQUET_ROW_GROUP_SIZE + 5
+    batches = (  # frames that don't line up with row groups
+        pl.DataFrame({"n": range(start, min(start + 50_000, total))})
+        for start in range(0, total, 50_000)
+    )
+    sink_batches(batches, pl.Schema({"n": pl.Int64}), path)
+    meta = pq.ParquetFile(path).metadata
+    sizes = [meta.row_group(i).num_rows for i in range(meta.num_row_groups)]
+    assert sizes == [PARQUET_ROW_GROUP_SIZE, PARQUET_ROW_GROUP_SIZE, 5]
+    assert meta.row_group(0).column(0).compression == "ZSTD"
+    assert pl.read_parquet(path)["n"].to_list() == list(range(total))
+
+
+def test_sink_batches_with_no_rows_writes_an_empty_file(tmp_path: Path) -> None:
+    from neatload.write import sink_batches
+
+    path = tmp_path / "out.parquet"
+    schema = pl.Schema({"a": pl.String, "d": pl.Date})
+    sink_batches(iter([]), schema, path)
+    df = pl.read_parquet(path)
+    assert df.height == 0 and df.schema == schema

@@ -71,6 +71,10 @@ def run(
         str, typer.Option("--decimal-sep", help="auto, . or ,")
     ] = "auto",
     sample_rows: Annotated[int, typer.Option("--sample-rows")] = 10_000,
+    batch_rows: Annotated[
+        int,
+        typer.Option("--batch-rows", help="Rows cleaned at a time (caps memory)."),
+    ] = 25_000,
     min_match: Annotated[float, typer.Option("--min-match")] = 0.98,
     max_reject_rate: Annotated[float, typer.Option("--max-reject-rate")] = 0.01,
     rejects: Annotated[Path | None, typer.Option("--rejects")] = None,
@@ -98,6 +102,7 @@ def run(
             date_order=date_order,
             decimal_sep=decimal_sep,  # type: ignore[arg-type]
             sample_rows=sample_rows,
+            batch_rows=batch_rows,
             min_match=min_match,
             max_reject_rate=max_reject_rate,
             rejects=rejects,

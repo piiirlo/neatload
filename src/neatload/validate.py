@@ -5,25 +5,32 @@ A value fails when its cleaned text is non-null and its typed value is null
 rejected whole. Ragged and malformed-quoting records from the pre-pass go to
 the same rejects file, so there's one place to look.
 
-Everything stays lazy. run_validation executes the rejects sink, the stats
-and (optionally) a good-rows sink together with pl.collect_all, so Polars
-reads and cleans the data once for all of them.
+run_validation works batch by batch (prep.batches: at most batch_rows rows
+of the pre-pass copy at a time), so memory is capped by the batch size, not
+the file size. For each batch the stats, the rejects and the good rows come
+out of one pl.collect_all, so each batch is cleaned once. Good rows are
+appended to one Parquet file, rejects to one CSV (the batch's cast failures
+merged with the ragged records whose record numbers fall in the batch, so the
+file stays sorted by _record_number), and stats and cleanup counts are
+summed across batches.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 import polars as pl
 
 from neatload.clean import cleanup_exprs, text_expr, typed_expr
 from neatload.io import LINE_COL, RECORD_COL, PrepassResult
 from neatload.models import ColumnType, TableSchema
+from neatload.write import sink_batches
 
 REJECT_COLUMNS = ["_record_number", "_line_number", "_reasons", "_raw"]
+DEFAULT_BATCH_ROWS = 25_000
 REASON_SEPARATOR = " | "
 _HAS_STATS = {
     ColumnType.integer,
@@ -35,7 +42,7 @@ _HAS_STATS = {
 
 @dataclass(frozen=True)
 class Validation:
-    """The lazy plans. Nothing has run yet."""
+    """The lazy plans for one batch. Nothing has run yet."""
 
     good: pl.LazyFrame  # typed schema columns only, original row order
     rejects: pl.LazyFrame  # REJECT_COLUMNS, sorted by _record_number
@@ -65,11 +72,14 @@ def _csv_field(value: pl.Expr) -> pl.Expr:
     return pl.when(value.str.contains(r'[",\r\n]')).then(quoted).otherwise(value)
 
 
-def validate(
-    prep: PrepassResult, schema: TableSchema, null_tokens: Iterable[str]
+def _plans(
+    source: pl.LazyFrame,
+    ragged: pl.LazyFrame,
+    schema: TableSchema,
+    null_tokens: Iterable[str],
 ) -> Validation:
-    """Build the plans. Decimal columns must already be resolved from the full
-    file (clean.resolve_decimal_types), or the cast could round."""
+    """Build the plans for source (good records, as prep.scan() gives them)
+    and ragged (rejects from the pre-pass for the same record range)."""
     tokens = list(null_tokens)
     columns = schema.columns
     text = [f"__text_{i}" for i in range(len(columns))]
@@ -77,8 +87,7 @@ def validate(
     failed = [f"__failed_{i}" for i in range(len(columns))]
 
     staged = (
-        prep.scan()
-        .with_columns(
+        source.with_columns(
             text_expr(c, tokens).alias(text[i]) for i, c in enumerate(columns)
         )
         .with_columns(
@@ -118,23 +127,6 @@ def validate(
             [_csv_field(pl.col(c.name)) for c in columns], separator=","
         ).alias("_raw"),
     )
-    ragged = pl.scan_csv(
-        prep.ragged_path,
-        schema={
-            "record": pl.UInt64,
-            "line": pl.UInt64,
-            "expected_fields": pl.String,
-            "actual_fields": pl.String,
-            "reason": pl.String,
-            "raw": pl.String,
-        },
-        empty_string_is_null=False,
-    ).select(
-        pl.col("record").alias("_record_number"),
-        pl.col("line").alias("_line_number"),
-        pl.col("reason").alias("_reasons"),
-        pl.col("raw").alias("_raw"),
-    )
     rejects = pl.concat([cast_rejects, ragged]).sort("_record_number")
 
     labels: dict[str, list[str]] = {}
@@ -170,37 +162,105 @@ def validate(
 
 
 def run_validation(
-    validation: Validation,
+    prep: PrepassResult,
+    schema: TableSchema,
+    null_tokens: Iterable[str],
     *,
     rejects_path: Path,
-    good_sink: Callable[[pl.LazyFrame], pl.LazyFrame] | None = None,
+    parquet_path: Path | None = None,
+    batch_rows: int = DEFAULT_BATCH_ROWS,
 ) -> ValidationRun:
-    """Write the rejects file, compute stats, and run good_sink (e.g. a lazy
-    sink_parquet from write.py) in one pass over the data."""
-    plans = [
-        validation.stats,
-        validation.rejects.sink_csv(rejects_path, lazy=True),
-    ]
-    if good_sink is not None:
-        plans.append(good_sink(validation.good))
-    stats_df = pl.collect_all(plans)[0]
-    row = stats_df.row(0, named=True)
-    names = [
-        c.removesuffix("__nulls") for c in stats_df.columns if c.endswith("__nulls")
-    ]
-    return ValidationRun(
-        rows_good=row["__rows"],
-        columns={
-            name: ColumnStats(
-                null_count=row[f"{name}__nulls"],
-                min=row.get(f"{name}__min"),
-                max=row.get(f"{name}__max"),
-                cleanups={
-                    label: count
-                    for j, label in enumerate(validation.cleanup_labels[name])
-                    if (count := row[f"{name}__cleanup_{j}"])
-                },
-            )
-            for name in names
-        },
+    """Clean and validate every good record, batch by batch: write the rejects
+    file (always, header included), write good rows to parquet_path if given,
+    and return the good-row stats. Decimal columns must already be resolved
+    from the full file (clean.resolve_decimal_types), or the cast could round.
+
+    The batches are a Python generator that Polars' streaming sink_parquet
+    pulls from (write.sink_batches), so the good rows go straight to the
+    Parquet file in one pass and memory stays bounded by the batch size."""
+    tokens = list(null_tokens)
+    good_schema = pl.Schema(
+        _plans(prep.scan(), prep.scan_ragged(), schema, tokens).good.collect_schema()
     )
+    totals = _Totals()
+    with rejects_path.open("wb") as rejects_out:
+        batches = _good_batches(prep, schema, tokens, batch_rows, rejects_out, totals)
+        if parquet_path is None:
+            for _ in batches:
+                pass
+        else:
+            sink_batches(batches, good_schema, parquet_path)
+    return totals.result(schema)
+
+
+def _good_batches(
+    prep: PrepassResult,
+    schema: TableSchema,
+    tokens: list[str],
+    batch_rows: int,
+    rejects_out: BinaryIO,
+    totals: _Totals,
+) -> Iterator[pl.DataFrame]:
+    """Validate batch by batch. Rejects are appended to rejects_out (merged
+    with the ragged records in each batch's record range, so the file stays
+    sorted), stats are added to totals, and the good rows are yielded."""
+    ragged = prep.scan_ragged()
+    done = 0  # highest record number handled so far
+    header = True
+    for batch in prep.batches(batch_rows):
+        last = batch[RECORD_COL][-1]
+        in_range = pl.col("_record_number").is_between(done, last, closed="right")
+        plans = _plans(batch.lazy(), ragged.filter(in_range), schema, tokens)
+        stats, rejects, good = pl.collect_all([plans.stats, plans.rejects, plans.good])
+        rejects.write_csv(rejects_out, include_header=header)
+        totals.add(stats.row(0, named=True), plans.cleanup_labels)
+        header, done = False, last
+        yield good
+    tail = ragged.filter(pl.col("_record_number") > done).collect()
+    tail.write_csv(rejects_out, include_header=header)
+
+
+@dataclass
+class _Totals:
+    """Good-row stats summed (or min/max-ed) across batches."""
+
+    rows: int = 0
+    nulls: dict[str, int] = field(default_factory=dict)
+    mins: dict[str, Any] = field(default_factory=dict)
+    maxes: dict[str, Any] = field(default_factory=dict)
+    cleanups: dict[str, dict[str, int]] = field(default_factory=dict)
+
+    def add(self, row: dict[str, Any], labels: dict[str, list[str]]) -> None:
+        self.rows += row["__rows"]
+        for name, column_labels in labels.items():
+            self.nulls[name] = self.nulls.get(name, 0) + row[f"{name}__nulls"]
+            low, high = row.get(f"{name}__min"), row.get(f"{name}__max")
+            if low is not None:
+                current = self.mins.get(name)
+                self.mins[name] = low if current is None else min(current, low)
+            if high is not None:
+                current = self.maxes.get(name)
+                self.maxes[name] = high if current is None else max(current, high)
+            counts = self.cleanups.setdefault(name, {})
+            for j, label in enumerate(column_labels):
+                counts[label] = counts.get(label, 0) + (
+                    row[f"{name}__cleanup_{j}"] or 0
+                )
+
+    def result(self, schema: TableSchema) -> ValidationRun:
+        return ValidationRun(
+            rows_good=self.rows,
+            columns={
+                c.name: ColumnStats(
+                    null_count=self.nulls.get(c.name, 0),
+                    min=self.mins.get(c.name),
+                    max=self.maxes.get(c.name),
+                    cleanups={
+                        label: count
+                        for label, count in self.cleanups.get(c.name, {}).items()
+                        if count
+                    },
+                )
+                for c in schema.columns
+            },
+        )
