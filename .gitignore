@@ -18,3 +18,6 @@ big_orders*.csv
 big_orders*.parquet
 big_orders*.sql
 big_orders*_rejects.csv
+
+# neatload temp outputs (renamed into place on success; left only by a crash)
+*.neatload-tmp

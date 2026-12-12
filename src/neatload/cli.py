@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from neatload.errors import NeatloadError
 from neatload.models import DateOrder, NeatloadConfig
-from neatload.pipeline import to_parquet
+from neatload.pipeline import to_parquet, version
 from neatload.report import render
 
 EXIT_INTERNAL_ERROR = 4
@@ -53,6 +53,12 @@ def _config_error(err: ValidationError) -> str:
     return "; ".join(parts)
 
 
+def _print_version(value: bool) -> None:
+    if value:
+        sys.stdout.write(f"neatload {version()}\n")
+        raise typer.Exit(0)
+
+
 @app.command()
 def run(
     input_path: Annotated[
@@ -91,6 +97,15 @@ def run(
         Path | None,
         typer.Option("--report-json", help="Also write the report as JSON."),
     ] = None,
+    show_version: Annotated[
+        bool,
+        typer.Option(
+            "--version",
+            help="Print the version and exit.",
+            callback=_print_version,
+            is_eager=True,
+        ),
+    ] = False,
 ) -> None:
     """Clean a messy CSV into Parquet and print a CREATE TABLE statement."""
     try:
