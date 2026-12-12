@@ -78,7 +78,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "polars", specifier = ">=2.2.0" },
+    { name = "polars", specifier = ">=2.2.0,<2.3" },
     { name = "pyarrow", specifier = ">=26.0.1" },
     { name = "pydantic", specifier = ">=2.14.4" },
     { name = "typer", specifier = ">=0.29.3" },

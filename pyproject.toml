@@ -27,7 +27,11 @@ authors = [
 ]
 requires-python = ">=3.11"
 dependencies = [
-    "polars>=2.2.0",
+    # Upper bound on purpose: neatload uses polars.io.plugins.register_io_source,
+    # which Polars marks unstable, so a minor release may change or remove it.
+    # 2.2 is the version tested. .github/workflows/polars-latest.yml tests the
+    # newest Polars every week; raise the bound once it passes there.
+    "polars>=2.2.0,<2.3",
     "pyarrow>=26.0.1",
     "pydantic>=2.14.4",
     "typer>=0.29.3",

@@ -18,7 +18,8 @@ Crashing with a clear message beats loading wrong data. Every value either gets 
 - PyArrow (via Polars) for Parquet
 - Pydantic v2 for config and the schema contract only. Never validate row by row with Pydantic, it's far too slow.
 - Typer for the CLI
-- pytest + ruff for dev; GitHub Actions CI on ubuntu-latest and windows-latest
+- pytest + ruff for dev; GitHub Actions CI on ubuntu-latest and windows-latest, Python 3.11-3.13 (`.github/workflows/ci.yml`)
+- **Polars is pinned below the next minor version** (`polars>=2.2.0,<2.3` in pyproject.toml) because `write.sink_batches` uses `polars.io.plugins.register_io_source`, which Polars marks unstable. `.github/workflows/polars-latest.yml` runs weekly (Mondays) and on demand: it installs the newest Polars, ignoring the bound, and runs the tests on ubuntu. When it passes on a new minor, raise the bound (and relock); when it fails, fix neatload before raising it. Never drop the upper bound.
 
 Don't add other dependencies without asking.
 
@@ -114,6 +115,9 @@ Exit codes: `0` success. `1` the reject rate went over `--max-reject-rate` (file
 
 ## Shell
 The developer uses PowerShell on Windows. When suggesting commands, use PowerShell syntax (`$env:VAR = "x"`, backtick line continuation, `;` to chain commands in Windows PowerShell 5.1).
+
+## Backlog
+Measured but deferred work (performance options with their numbers and risks) lives in `docs/BACKLOG.md`. Read it before optimizing.
 
 ## Roadmap (don't build ahead of the current milestone)
 - **v0.1**: CSV -> Parquet + Postgres DDL, rejects file, report, CI.

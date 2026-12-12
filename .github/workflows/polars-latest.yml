@@ -1,0 +1,29 @@
+name: Polars latest
+
+# neatload pins Polars below the next minor version (see pyproject.toml)
+# because it relies on register_io_source, which Polars marks unstable.
+# This job ignores that upper bound and runs the tests against the newest
+# Polars, so we learn about breaking changes before users do.
+
+on:
+  schedule:
+    - cron: "0 6 * * 1" # Mondays 06:00 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10
+        with:
+          python-version: "3.13"
+      - run: uv sync --locked
+      # Installed straight into the environment: uv pip doesn't apply the
+      # project's polars<2.3 bound.
+      - run: uv pip install --upgrade polars
+      - run: uv run --no-sync python -c "import polars; print('Polars', polars.__version__)"
+      - run: uv run --no-sync pytest
