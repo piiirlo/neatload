@@ -7,7 +7,7 @@ tests in tests/test_clean.py hold the two to the same answers.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 import polars as pl
 
@@ -62,30 +62,50 @@ def _money_pattern(decimal_sep: DecimalSep) -> str:
     )
 
 
+def _from_groups(
+    text: pl.Expr, pattern: str, build: Callable[[Callable[[str], pl.Expr]], pl.Expr]
+) -> pl.Expr:
+    """Run the regex once per value and build a result from its groups.
+
+    Reading several fields of one extract_groups() result makes Polars run
+    the regex once per read. Here the groups are extracted once and the
+    result is computed inside the struct, where pl.field(name) reads a group.
+    """
+    out = "__neatload_out"
+    return (
+        text.str.extract_groups(pattern)
+        .struct.with_fields(build(pl.field).alias(out))
+        .struct.field(out)
+    )
+
+
 def decimal_text_expr(text: pl.Expr, decimal_sep: DecimalSep) -> pl.Expr:
     """Money text -> canonical number text like "-1234.50" (NULL if invalid)."""
-    g = text.str.extract_groups(_money_pattern(decimal_sep))
-    currencies = pl.sum_horizontal(
-        g.struct.field(f"c{i}").is_not_null().cast(pl.Int8) for i in range(1, 6)
-    )
-    opened = g.struct.field("open").is_not_null()
-    closed = g.struct.field("close").is_not_null()
-    sign = g.struct.field("sign")
-    valid = (
-        g.struct.field("num").is_not_null()
-        & (currencies <= 1)
-        & (opened == closed)
-        & ~(opened & sign.is_not_null())
-    )
     thousands_sep = "." if decimal_sep == "," else ","
-    digits = (
-        g.struct.field("num")
-        .str.replace_all(thousands_sep, "", literal=True)
-        .str.replace(decimal_sep, ".", literal=True)
-    )
-    negative = opened | (sign == "-")
-    signed = pl.when(negative).then(pl.lit("-") + digits).otherwise(digits)
-    return pl.when(valid).then(signed)
+
+    def build(f: Callable[[str], pl.Expr]) -> pl.Expr:
+        currencies = pl.sum_horizontal(
+            f(f"c{i}").is_not_null().cast(pl.Int8) for i in range(1, 6)
+        )
+        opened = f("open").is_not_null()
+        closed = f("close").is_not_null()
+        sign = f("sign")
+        valid = (
+            f("num").is_not_null()
+            & (currencies <= 1)
+            & (opened == closed)
+            & ~(opened & sign.is_not_null())
+        )
+        digits = (
+            f("num")
+            .str.replace_all(thousands_sep, "", literal=True)
+            .str.replace(decimal_sep, ".", literal=True)
+        )
+        negative = opened | (sign == "-")
+        signed = pl.when(negative).then(pl.lit("-") + digits).otherwise(digits)
+        return pl.when(valid).then(signed)
+
+    return _from_groups(text, _money_pattern(decimal_sep), build)
 
 
 class DecimalTooWideError(AmbiguityError):
@@ -219,32 +239,46 @@ def date_expr(text: pl.Expr, order: DateOrder | None) -> pl.Expr:
     """Try every date format and coalesce. Year-last values use the column's
     day/month order; with no order they never parse."""
 
-    def groups(pattern: str) -> tuple[pl.Expr, pl.Expr, pl.Expr]:
-        g = text.str.extract_groups(pattern)
-        return g.struct.field("1"), g.struct.field("2"), g.struct.field("3")
-
-    candidates = []
-    for sep in ("-", "/"):  # year first: ISO and %Y/%m/%d
-        y, m, d = groups(
-            rf"^([0-9]{{4}}){re.escape(sep)}([0-9]{{1,2}}){re.escape(sep)}([0-9]{{1,2}})$"
-        )
-        candidates.append(_iso_date(y, m, d))
-    if order in (DateOrder.mdy, DateOrder.dmy):
-        for sep in ("/", "-", "."):  # year last
-            s = re.escape(sep)
-            a, b, y = groups(rf"^([0-9]{{1,2}}){s}([0-9]{{1,2}}){s}([0-9]{{4}})$")
-            month, day = (a, b) if order is DateOrder.mdy else (b, a)
-            candidates.append(_iso_date(y, month, day))
-
     def month_number(name: pl.Expr) -> pl.Expr:
         return name.str.to_lowercase().replace_strict(
             _MONTHS, default=None, return_dtype=pl.String
         )
 
-    mon, d, y = groups(r"^([A-Za-z]{3})\s+([0-9]{1,2})\s+([0-9]{4})$")  # %b %d %Y
-    candidates.append(_iso_date(y, month_number(mon), d))
-    d, mon, y = groups(r"^([0-9]{1,2})\s+([A-Za-z]{3})\s+([0-9]{4})$")  # %d %b %Y
-    candidates.append(_iso_date(y, month_number(mon), d))
+    candidates = []
+    for sep in ("-", "/"):  # year first: ISO and %Y/%m/%d
+        s = re.escape(sep)
+        candidates.append(
+            _from_groups(
+                text,
+                rf"^([0-9]{{4}}){s}([0-9]{{1,2}}){s}([0-9]{{1,2}})$",
+                lambda f: _iso_date(f("1"), f("2"), f("3")),
+            )
+        )
+    if order in (DateOrder.mdy, DateOrder.dmy):
+        month, day = ("1", "2") if order is DateOrder.mdy else ("2", "1")
+        for sep in ("/", "-", "."):  # year last
+            s = re.escape(sep)
+            candidates.append(
+                _from_groups(
+                    text,
+                    rf"^([0-9]{{1,2}}){s}([0-9]{{1,2}}){s}([0-9]{{4}})$",
+                    lambda f: _iso_date(f("3"), f(month), f(day)),
+                )
+            )
+    candidates.append(  # %b %d %Y
+        _from_groups(
+            text,
+            r"^([A-Za-z]{3})\s+([0-9]{1,2})\s+([0-9]{4})$",
+            lambda f: _iso_date(f("3"), month_number(f("1")), f("2")),
+        )
+    )
+    candidates.append(  # %d %b %Y
+        _from_groups(
+            text,
+            r"^([0-9]{1,2})\s+([A-Za-z]{3})\s+([0-9]{4})$",
+            lambda f: _iso_date(f("3"), month_number(f("2")), f("1")),
+        )
+    )
     return pl.coalesce(candidates)
 
 
@@ -258,8 +292,16 @@ def timestamp_expr(text: pl.Expr, timezone_aware: bool) -> pl.Expr:
     """ISO 8601 timestamps. In an aware column, values with an offset are
     converted to UTC and values without one fail; in a naive column it's the
     other way round (the sniffer made the same split)."""
-    g = text.str.extract_groups(_TIMESTAMP)
-    f = g.struct.field
+
+    def build(f: Callable[[str], pl.Expr]) -> pl.Expr:
+        return _timestamp_from_groups(f, timezone_aware)
+
+    return _from_groups(text, _TIMESTAMP, build)
+
+
+def _timestamp_from_groups(
+    f: Callable[[str], pl.Expr], timezone_aware: bool
+) -> pl.Expr:
     canonical = pl.concat_str(
         [
             f("1"), pl.lit("-"), f("2").str.zfill(2), pl.lit("-"), f("3").str.zfill(2),
