@@ -22,9 +22,7 @@ classifiers = [
     "Topic :: Utilities",
     "Typing :: Typed",
 ]
-authors = [
-    { name = "mohamed_taouil", email = "mohamedtaouil666@gmail.com" }
-]
+authors = [{ name = "Mohamed TAOUIL" }]
 requires-python = ">=3.11"
 dependencies = [
     # Upper bound on purpose: neatload uses polars.io.plugins.register_io_source,
@@ -38,11 +36,10 @@ dependencies = [
 ]
 
 [project.urls]
-# Placeholders: replace OWNER once the repository is public.
-Homepage = "https://github.com/OWNER/neatload"
-Repository = "https://github.com/OWNER/neatload"
-Issues = "https://github.com/OWNER/neatload/issues"
-Changelog = "https://github.com/OWNER/neatload/releases"
+Homepage = "https://github.com/piiirlo/neatload"
+Repository = "https://github.com/piiirlo/neatload"
+Issues = "https://github.com/piiirlo/neatload/issues"
+Changelog = "https://github.com/piiirlo/neatload/blob/main/CHANGELOG.md"
 
 [project.scripts]
 neatload = "neatload.cli:main"

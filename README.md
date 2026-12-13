@@ -59,7 +59,7 @@ pip install neatload        # not on PyPI yet (planned for v0.4)
 Until then, install from a clone:
 
 ```
-git clone https://github.com/OWNER/neatload
+git clone https://github.com/piiirlo/neatload
 cd neatload
 uv tool install .           # or: pip install .
 ```
