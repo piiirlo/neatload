@@ -1,0 +1,14 @@
+# Actions are pinned to exact versions (setup-uv has no floating major tags),
+# so Dependabot opens PRs to bump them. It also updates uv.lock; the
+# polars<2.3 bound in pyproject.toml is deliberate (see CLAUDE.md), so a
+# Polars minor bump has to wait for the polars-latest workflow to pass.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: uv
+    directory: /
+    schedule:
+      interval: weekly

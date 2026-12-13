@@ -19,6 +19,7 @@ Crashing with a clear message beats loading wrong data. Every value either gets 
 - Pydantic v2 for config and the schema contract only. Never validate row by row with Pydantic, it's far too slow.
 - Typer for the CLI
 - pytest + ruff for dev; GitHub Actions CI on ubuntu-latest and windows-latest, Python 3.11-3.13 (`.github/workflows/ci.yml`)
+- GitHub Actions are pinned to exact versions (e.g. `astral-sh/setup-uv@v10.4.2`: setup-uv publishes no floating major tag like `v10`, so `@v10` fails every job). `.github/dependabot.yml` bumps them weekly through PRs, and updates `uv.lock` the same way.
 - **Polars is pinned below the next minor version** (`polars>=2.2.0,<2.3` in pyproject.toml) because `write.sink_batches` uses `polars.io.plugins.register_io_source`, which Polars marks unstable. `.github/workflows/polars-latest.yml` runs weekly (Mondays) and on demand: it installs the newest Polars, ignoring the bound, and runs the tests on ubuntu. When it passes on a new minor, raise the bound (and relock); when it fails, fix neatload before raising it. Never drop the upper bound.
 
 Don't add other dependencies without asking.
